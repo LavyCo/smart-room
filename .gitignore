@@ -1,0 +1,20 @@
+# Build artifacts
+bin/
+*.o
+*.a
+*.so
+
+# IDE settings
+.vscode/
+
+# Logs
+*.log
+
+# Temporary files
+*.tmp
+*.swp
+*~
+
+# Core dumps
+core
+core.*
