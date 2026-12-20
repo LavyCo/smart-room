@@ -25,4 +25,14 @@ int gpio_read(GpioHandle *gpio);
 
 void gpio_close(GpioHandle *gpio);
 
+#define GPIO_EVENT_RISING 1
+#define GPIO_EVENT_FALLING 2
+
+int gpio_init_events(GpioHandle *gpio,
+                     unsigned int pin);
+
+int gpio_get_event_fd(GpioHandle *gpio);
+
+int gpio_read_event(GpioHandle *gpio);
+
 #endif

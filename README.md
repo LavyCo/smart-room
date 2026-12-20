@@ -14,7 +14,7 @@ The application is designed around three independent processes:
 - `lightingd` – Lighting control and automatic dimming.
 - `temperatured` – Temperature monitoring and fan control.
 
-The architecture includes shared utilities, a Hardware Abstraction Layer (HAL), inter-process communication, and process supervision.
+The planned architecture includes shared utilities, a Hardware Abstraction Layer (HAL), inter-process communication, and process supervision.
 
 ## Technologies
 
@@ -23,7 +23,8 @@ The architecture includes shared utilities, a Hardware Abstraction Layer (HAL), 
 - Buildroot
 - Raspberry Pi 5
 - GPIO / libgpiod
-- I2C / BME280
+- I2C / SMBus
+- BME280
 - Software PWM
 - UNIX Domain Sockets
 - epoll / timerfd
@@ -41,24 +42,69 @@ The architecture includes shared utilities, a Hardware Abstraction Layer (HAL), 
 - `tests/` – Test programs.
 - `Makefile` – Build configuration.
 
+## Hardware Abstraction Layer
+
+- GPIO input and output.
+- GPIO edge-event monitoring using epoll.
+- LED control and software PWM.
+- PIR motion detection.
+- Relay and fan control.
+- I2C communication using SMBus.
+- BME280 initialization, calibration and temperature measurement.
+
 ## Build
 
+### Native Build
+
 ```bash
+make clean
 make
+make tests
 ```
+
+### Cross Compilation – Raspberry Pi 5
+
+```bash
+make clean
+
+make CROSS_COMPILE=$HOME/rpi-buildroot-2026.08/output/host/bin/aarch64-linux- all tests hardware-tests
+```
+
+## Validation
+
+| Test | Platform | Result |
+|---|---|---|
+| Timing utilities | Linux VM | PASS |
+| GPIO and relay control | Raspberry Pi 5 | PASS |
+| LED control | Raspberry Pi 5 | PASS |
+| Software PWM | Raspberry Pi 5 | PASS |
+| PIR motion detection | Raspberry Pi 5 | PASS |
+| PIR events with epoll | Raspberry Pi 5 | PASS |
+| BME280 temperature measurement | Raspberry Pi 5 | PASS |
+| Native compilation | Linux VM | PASS |
+| ARM64 cross-compilation | Buildroot Toolchain | PASS |
 
 ## Development Status
 
-Current milestone: v0.1.0 – Project Foundation
+Current milestone: **v0.2.0 – Hardware Abstraction Layer**
+
+Completed:
 
 - Initial application structure.
-- Shared logging utilities.
-- Configuration management.
-- Timing utilities.
-- Initial GPIO HAL implementation.
-- Successful GPIO HAL cross-compilation and linking.
+- Shared logging, configuration and timing utilities.
+- GPIO, PWM and I2C HAL implementations.
+- BME280 temperature measurement.
+- Individual hardware functional tests.
+- Native and ARM64 cross-compilation using Makefile.
 
-GPIO HAL runtime validation on Raspberry Pi is pending. Full system functionality is under development.
+Next milestone:
+
+- Application process implementation.
+- Inter-process communication.
+- Automatic lighting and temperature-based fan control.
+- Process supervision using Monit.
+- Configuration interface using Dialog.
+- Full system integration and validation.
 
 ## Version Management
 

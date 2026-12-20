@@ -93,3 +93,45 @@ void gpio_close(GpioHandle *gpio)
         gpio->chip = NULL;
     }
 }
+int gpio_init_events(GpioHandle *gpio,
+                     unsigned int pin)
+{
+    if (gpio_init(gpio, pin) != 0)
+        return -1;
+
+    if (gpiod_line_request_both_edges_events(
+            gpio->line, "smart-room") < 0)
+    {
+        gpio_close(gpio);
+        return -1;
+    }
+
+    return 0;
+}
+
+int gpio_get_event_fd(GpioHandle *gpio)
+{
+    if (gpio == NULL || gpio->line == NULL)
+        return -1;
+
+    return gpiod_line_event_get_fd(gpio->line);
+}
+
+int gpio_read_event(GpioHandle *gpio)
+{
+    struct gpiod_line_event event;
+
+    if (gpio == NULL || gpio->line == NULL)
+        return -1;
+
+    if (gpiod_line_event_read(gpio->line, &event) < 0)
+        return -1;
+
+    if (event.event_type == GPIOD_LINE_EVENT_RISING_EDGE)
+        return GPIO_EVENT_RISING;
+
+    if (event.event_type == GPIOD_LINE_EVENT_FALLING_EDGE)
+        return GPIO_EVENT_FALLING;
+
+    return -1;
+}
