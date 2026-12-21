@@ -182,6 +182,36 @@ Next milestone:
 - Configuration interface using Dialog.
 - Full system integration and validation.
 
+## v0.2.2 - Motion Daemon & IPC Integration
+
+### Implemented Features
+
+- Motion daemon using GPIO edge events and epoll.
+- UNIX Domain Socket IPC using SOCK_DGRAM.
+- Non-blocking IPC communication.
+- SIGINT and SIGTERM handling.
+- Independent operation when the IPC receiver is unavailable.
+- Updated Makefile and IPC test programs.
+
+### Validation
+
+- Native IPC unit tests: 5/5 PASS.
+- ARM64 cross-compilation: PASS.
+- Raspberry Pi PIR event detection: PASS.
+- IPC communication between two processes: PASS.
+- Operation without an IPC receiver: PASS.
+- Graceful shutdown of both test processes: PASS.
+
+### Pending Implementation
+
+- Lighting daemon (lightingd).
+- Temperature daemon (temperatured).
+- Initial state synchronization and crash recovery.
+- Direct SIGTERM validation for motiond.
+- Monit and Dialog integration.
+- Buildroot application package integration.
+
+
 ## Version Management
 
 The project uses a single main branch, Git tags, and Semantic Versioning (MAJOR.MINOR.PATCH).

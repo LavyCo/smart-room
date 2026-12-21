@@ -17,17 +17,22 @@ PWM_HDR = include/pwm_hal.h
 I2C_SRC = hal/i2c_hal.c hal/bme280.c
 I2C_HDR = include/i2c_hal.h include/bme280.h
 
+IPC_SRC = common/ipc.c
+IPC_HDR = include/ipc.h
+
 TARGETS = $(BIN_DIR)/motiond \
           $(BIN_DIR)/lightingd \
           $(BIN_DIR)/temperatured
 
-NATIVE_TESTS = $(BIN_DIR)/test_timing
+NATIVE_TESTS = $(BIN_DIR)/test_timing \
+               $(BIN_DIR)/test_ipc
 
 HARDWARE_TESTS = $(BIN_DIR)/test_gpio \
                  $(BIN_DIR)/test_pwm \
                  $(BIN_DIR)/test_pir \
                  $(BIN_DIR)/test_pir_events \
-                 $(BIN_DIR)/test_bme280
+                 $(BIN_DIR)/test_bme280 \
+				 $(BIN_DIR)/test_ipc_receiver
 
 .PHONY: all tests hardware-tests clean
 
@@ -42,9 +47,17 @@ $(BIN_DIR):
 
 $(BIN_DIR)/%: $(SRC_DIR)/%.c $(COMMON_SRC) $(COMMON_HDR) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< $(COMMON_SRC) -o $@
+$(BIN_DIR)/motiond: $(SRC_DIR)/motiond.c $(COMMON_SRC) $(COMMON_HDR) $(GPIO_SRC) $(GPIO_HDR) $(IPC_SRC) $(IPC_HDR) | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(COMMON_SRC) $(GPIO_SRC) $(IPC_SRC) -o $@ -lgpiod
 
 $(BIN_DIR)/test_timing: $(TEST_DIR)/test_timing.c common/timing.c include/timing.h | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< common/timing.c -o $@
+
+$(BIN_DIR)/test_ipc: $(TEST_DIR)/test_ipc.c $(IPC_SRC) $(IPC_HDR) | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(IPC_SRC) -o $@
+
+$(BIN_DIR)/test_ipc_receiver: $(TEST_DIR)/test_ipc_receiver.c $(IPC_SRC) $(IPC_HDR) | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(IPC_SRC) -o $@
 
 $(BIN_DIR)/test_gpio: $(TEST_DIR)/test_gpio.c $(GPIO_SRC) $(GPIO_HDR) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< $(GPIO_SRC) -o $@ -lgpiod
