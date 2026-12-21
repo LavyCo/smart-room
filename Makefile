@@ -50,6 +50,12 @@ $(BIN_DIR)/%: $(SRC_DIR)/%.c $(COMMON_SRC) $(COMMON_HDR) | $(BIN_DIR)
 $(BIN_DIR)/motiond: $(SRC_DIR)/motiond.c $(COMMON_SRC) $(COMMON_HDR) $(GPIO_SRC) $(GPIO_HDR) $(IPC_SRC) $(IPC_HDR) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< $(COMMON_SRC) $(GPIO_SRC) $(IPC_SRC) -o $@ -lgpiod
 
+$(BIN_DIR)/lightingd: $(SRC_DIR)/lightingd.c \
+	$(COMMON_SRC) $(COMMON_HDR) \
+	$(PWM_SRC) $(PWM_HDR) \
+	$(IPC_SRC) $(IPC_HDR) | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(COMMON_SRC) $(PWM_SRC) $(IPC_SRC) -o $@ -lperiphery
+
 $(BIN_DIR)/test_timing: $(TEST_DIR)/test_timing.c common/timing.c include/timing.h | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< common/timing.c -o $@
 

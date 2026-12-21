@@ -211,6 +211,38 @@ Next milestone:
 - Monit and Dialog integration.
 - Buildroot application package integration.
 
+## v0.2.3 – Lighting Daemon Integration
+
+### Implemented
+
+- Modular lighting daemon with centralized resource management.
+- IPC communication between motiond and lightingd using Unix Domain Sockets.
+- Event-driven architecture using epoll and timerfd.
+- Hardware PWM control of two LEDs using C-Periphery.
+- Three lighting states: OFF, ON and DIM.
+- Configurable inactivity timeout, dim duration and brightness.
+- Timer cancellation and brightness restoration upon renewed motion.
+- Graceful shutdown using SIGINT and SIGTERM.
+
+### Validation
+
+Tested on Raspberry Pi 5:
+
+- Successful ARM64 cross-compilation.
+- Motion detection and LED activation.
+- Full ON → DIM → OFF lighting cycle.
+- Motion detection during full brightness and dimming.
+- Independent operation of lightingd after stopping motiond.
+- Process termination and IPC socket removal.
+
+### Pending
+
+- Initial motion state synchronization and crash recovery.
+- Temperature daemon and fan control integration.
+- Monit process supervision.
+- Dialog configuration interface.
+- Buildroot application package integration.
+
 
 ## Version Management
 
