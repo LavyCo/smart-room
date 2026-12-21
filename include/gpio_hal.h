@@ -4,7 +4,7 @@
 #define GPIO_CHIP "/dev/gpiochip0"
 
 #define LED1_GPIO 18
-#define LED2_GPIO 23
+#define LED2_GPIO 19
 #define PIR_GPIO 17
 #define RELAY_GPIO 24
 

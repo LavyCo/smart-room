@@ -1,66 +1,95 @@
-#define _POSIX_C_SOURCE 200809L
 
-#include <time.h>
-#include <errno.h>
+#include <stdio.h>
 #include <stddef.h>
 #include "pwm_hal.h"
 
-static int sleep_us(unsigned int microseconds)
+int pwm_hal_init(PwmHandle *pwm, unsigned int channel)
 {
-    struct timespec delay;
+    if (pwm == NULL || pwm->handle != NULL)
+        return -1;
 
-    delay.tv_sec = microseconds / 1000000;
-    delay.tv_nsec = (microseconds % 1000000) * 1000L;
+    pwm->handle = pwm_new();
 
-    while (nanosleep(&delay, &delay) == -1)
+    if (pwm->handle == NULL)
+        return -1;
+
+    if (pwm_open(pwm->handle, PWM_CHIP, channel) != 0)
+        goto open_error;
+
+    if (pwm_disable(pwm->handle) != 0)
+        goto config_error;
+
+    if (pwm_set_duty_cycle_ns(pwm->handle, 0) != 0)
+        goto config_error;
+
+    if (pwm_set_period_ns(pwm->handle, PWM_PERIOD_NS) != 0)
+        goto config_error;
+
+    if (pwm_enable(pwm->handle) != 0)
+        goto config_error;
+
+    return 0;
+
+config_error:
+    fprintf(stderr, "PWM configuration failed: %s\n",
+            pwm_errmsg(pwm->handle));
+
+    pwm_close(pwm->handle);
+    pwm_free(pwm->handle);
+    pwm->handle = NULL;
+
+    return -1;
+
+open_error:
+    fprintf(stderr, "PWM open failed: %s\n",
+            pwm_errmsg(pwm->handle));
+
+    pwm_free(pwm->handle);
+    pwm->handle = NULL;
+
+    return -1;
+}
+
+int pwm_hal_set_brightness(PwmHandle *pwm,
+                           unsigned int brightness_percent)
+{
+    uint64_t duty_cycle_ns;
+
+    if (pwm == NULL || pwm->handle == NULL ||
+        brightness_percent > 100)
+        return -1;
+
+    duty_cycle_ns = PWM_PERIOD_NS * brightness_percent / 100;
+
+    if (pwm_set_duty_cycle_ns(pwm->handle, duty_cycle_ns) != 0)
     {
-        if (errno != EINTR)
-            return -1;
+        fprintf(stderr, "PWM brightness failed: %s\n",
+                pwm_errmsg(pwm->handle));
+
+        return -1;
     }
 
     return 0;
 }
 
-int pwm_run(GpioHandle *gpio,
-            unsigned int brightness_percent,
-            unsigned int duration_ms)
+int pwm_hal_close(PwmHandle *pwm)
 {
-    unsigned int on_time;
-    unsigned int off_time;
-    unsigned int cycles;
+    int result = 0;
 
-    if (gpio == NULL || brightness_percent > 100)
+    if (pwm == NULL || pwm->handle == NULL)
         return -1;
 
-    on_time = PWM_PERIOD_US * brightness_percent / 100;
-    off_time = PWM_PERIOD_US - on_time;
+    if (pwm_set_duty_cycle_ns(pwm->handle, 0) != 0)
+        result = -1;
 
-    cycles = duration_ms / (PWM_PERIOD_US / 1000);
+    if (pwm_disable(pwm->handle) != 0)
+        result = -1;
 
-    for (unsigned int i = 0; i < cycles; i++)
-    {
-        if (on_time > 0)
-        {
-            if (gpio_write(gpio, 1) != 0)
-                goto error;
+    if (pwm_close(pwm->handle) != 0)
+        result = -1;
 
-            if (sleep_us(on_time) != 0)
-                goto error;
-        }
+    pwm_free(pwm->handle);
+    pwm->handle = NULL;
 
-        if (off_time > 0)
-        {
-            if (gpio_write(gpio, 0) != 0)
-                goto error;
-
-            if (sleep_us(off_time) != 0)
-                goto error;
-        }
-    }
-
-    return gpio_write(gpio, 0);
-
-error:
-    gpio_write(gpio, 0);
-    return -1;
+    return result;
 }

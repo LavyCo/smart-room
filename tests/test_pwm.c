@@ -1,51 +1,80 @@
+
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include "pwm_hal.h"
-
-static int test_led(unsigned int pin)
-{
-    GpioHandle led = {0};
-    int result = -1;
-
-    if (gpio_init_output(&led, pin, 0) != 0)
-    {
-        perror("LED initialization failed");
-        return -1;
-    }
-
-    printf("GPIO%u: Brightness 100%%\n", pin);
-
-    if (pwm_run(&led, 100, 3000) != 0)
-        goto cleanup;
-
-    printf("GPIO%u: Brightness 20%%\n", pin);
-
-    if (pwm_run(&led, 20, 5000) != 0)
-        goto cleanup;
-
-    printf("GPIO%u: Brightness 0%%\n", pin);
-
-    if (pwm_run(&led, 0, 2000) != 0)
-        goto cleanup;
-
-    result = 0;
-
-cleanup:
-    gpio_write(&led, 0);
-    gpio_close(&led);
-
-    return result;
-}
 
 int main(void)
 {
-    if (test_led(LED1_GPIO) != 0)
-        return EXIT_FAILURE;
+    PwmHandle led1 = {0};
+    PwmHandle led2 = {0};
+    int result = EXIT_FAILURE;
 
-    if (test_led(LED2_GPIO) != 0)
-        return EXIT_FAILURE;
+    if (pwm_hal_init(&led1, LED1_PWM_CHANNEL) != 0)
+        goto cleanup;
 
-    printf("PWM test completed successfully\n");
+    if (pwm_hal_init(&led2, LED2_PWM_CHANNEL) != 0)
+        goto cleanup;
 
-    return EXIT_SUCCESS;
+    printf("Test 1: Both LEDs 100%%\n");
+
+    if (pwm_hal_set_brightness(&led1, 100) != 0 ||
+        pwm_hal_set_brightness(&led2, 100) != 0)
+        goto cleanup;
+
+    sleep(3);
+
+    printf("Test 2: LED1 100%%, LED2 20%%\n");
+
+    if (pwm_hal_set_brightness(&led1, 100) != 0 ||
+        pwm_hal_set_brightness(&led2, 20) != 0)
+        goto cleanup;
+
+    sleep(3);
+
+    printf("Test 3: LED1 20%%, LED2 100%%\n");
+
+    if (pwm_hal_set_brightness(&led1, 20) != 0 ||
+        pwm_hal_set_brightness(&led2, 100) != 0)
+        goto cleanup;
+
+    sleep(3);
+
+    printf("Test 4: Both LEDs 20%%\n");
+
+    if (pwm_hal_set_brightness(&led1, 20) != 0 ||
+        pwm_hal_set_brightness(&led2, 20) != 0)
+        goto cleanup;
+
+    sleep(3);
+
+    printf("Test 5: Both LEDs OFF\n");
+
+    if (pwm_hal_set_brightness(&led1, 0) != 0 ||
+        pwm_hal_set_brightness(&led2, 0) != 0)
+        goto cleanup;
+
+    sleep(2);
+
+    result = EXIT_SUCCESS;
+
+cleanup:
+    if (led1.handle != NULL)
+    {
+        if (pwm_hal_close(&led1) != 0)
+            result = EXIT_FAILURE;
+    }
+
+    if (led2.handle != NULL)
+    {
+        if (pwm_hal_close(&led2) != 0)
+            result = EXIT_FAILURE;
+    }
+
+    if (result == EXIT_SUCCESS)
+        printf("Hardware PWM test completed successfully\n");
+    else
+        fprintf(stderr, "Hardware PWM test failed\n");
+
+    return result;
 }

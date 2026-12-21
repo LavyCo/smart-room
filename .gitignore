@@ -18,3 +18,5 @@ bin/
 # Core dumps
 core
 core.*
+# Compiled Device Tree Overlays
+*.dtbo

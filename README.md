@@ -1,3 +1,4 @@
+
 # Smart Room – Embedded Linux
 
 ## Overview
@@ -25,7 +26,8 @@ The planned architecture includes shared utilities, a Hardware Abstraction Layer
 - GPIO / libgpiod
 - I2C / SMBus
 - BME280
-- Software PWM
+- Hardware PWM / C-Periphery 2.4.3
+- Device Tree Overlay
 - UNIX Domain Sockets
 - epoll / timerfd
 - Monit
@@ -40,17 +42,71 @@ The planned architecture includes shared utilities, a Hardware Abstraction Layer
 - `config/` – Configuration files.
 - `scripts/` – System and deployment scripts.
 - `tests/` – Test programs.
+- `overlays/` – Device Tree Overlay source files.
 - `Makefile` – Build configuration.
+
+## Hardware Mapping
+
+| Component | BCM GPIO | Physical Pin | Interface |
+|---|---|---|---|
+| LED1 | 18 | 12 | PWM Channel 2 |
+| LED2 | 19 | 35 | PWM Channel 3 |
+| PIR | 17 | 11 | GPIO Input |
+| Relay | 24 | 18 | GPIO Output |
+| BME280 SDA | 2 | 3 | I2C |
+| BME280 SCL | 3 | 5 | I2C |
+
+BME280 configuration:
+
+- Device: `/dev/i2c-1`
+- I2C address: `0x76`
 
 ## Hardware Abstraction Layer
 
-- GPIO input and output.
+- GPIO input and output using libgpiod.
 - GPIO edge-event monitoring using epoll.
-- LED control and software PWM.
+- Hardware PWM using C-Periphery.
+- Independent LED brightness control.
 - PIR motion detection.
 - Relay and fan control.
 - I2C communication using SMBus.
 - BME280 initialization, calibration and temperature measurement.
+
+### Hardware PWM
+
+The previous software PWM implementation was replaced with the Raspberry Pi 5 RP1 hardware PWM controller.
+
+- Controller: `/sys/class/pwm/pwmchip0`
+- Frequency: 1000 Hz
+- Period: 1000000 ns
+- Brightness range: 0–100%
+- LED1: Channel 2
+- LED2: Channel 3
+
+The hardware controller generates the PWM signal independently, without a software timing loop.
+
+## Buildroot Integration
+
+The following configuration enables hardware PWM support:
+
+- `CONFIG_PWM=y`
+- `CONFIG_PWM_RP1=y`
+- `CONFIG_PINCTRL_RP1=y`
+- `BR2_PACKAGE_C_PERIPHERY=y`
+
+The custom Device Tree Overlay enables the RP1 PWM controller and configures GPIO18 and GPIO19 for PWM operation.
+
+Overlay source:
+
+`overlays/smart-room-pwm-overlay.dts`
+
+Boot configuration:
+
+```ini
+dtoverlay=smart-room-pwm
+```
+
+The Buildroot board configuration and post-image script were updated to compile the overlay and include it in the boot partition automatically.
 
 ## Build
 
@@ -58,8 +114,8 @@ The planned architecture includes shared utilities, a Hardware Abstraction Layer
 
 ```bash
 make clean
-make
-make tests
+make all tests
+./bin/test_timing
 ```
 
 ### Cross Compilation – Raspberry Pi 5
@@ -70,23 +126,40 @@ make clean
 make CROSS_COMPILE=$HOME/rpi-buildroot-2026.08/output/host/bin/aarch64-linux- all tests hardware-tests
 ```
 
+Hardware tests require the Raspberry Pi 5 target and its configured hardware interfaces.
+
 ## Validation
 
 | Test | Platform | Result |
 |---|---|---|
 | Timing utilities | Linux VM | PASS |
 | GPIO and relay control | Raspberry Pi 5 | PASS |
-| LED control | Raspberry Pi 5 | PASS |
-| Software PWM | Raspberry Pi 5 | PASS |
 | PIR motion detection | Raspberry Pi 5 | PASS |
 | PIR events with epoll | Raspberry Pi 5 | PASS |
 | BME280 temperature measurement | Raspberry Pi 5 | PASS |
+| Hardware PWM using Sysfs | Raspberry Pi 5 | PASS |
+| Hardware PWM using C-Periphery | Raspberry Pi 5 | PASS |
+| Independent LED brightness control | Raspberry Pi 5 | PASS |
 | Native compilation | Linux VM | PASS |
 | ARM64 cross-compilation | Buildroot Toolchain | PASS |
+| Buildroot image generation | Linux VM | PASS |
+| Boot partition content verification | Linux VM | PASS |
+
+### Hardware PWM Test
+
+| Test | LED1 | LED2 | Result |
+|---|---|---|---|
+| 1 | 100% | 100% | PASS |
+| 2 | 100% | 20% | PASS |
+| 3 | 20% | 100% | PASS |
+| 4 | 20% | 20% | PASS |
+| 5 | OFF | OFF | PASS |
+
+All five functional PWM tests completed successfully with exit code 0.
 
 ## Development Status
 
-Current milestone: **v0.2.0 – Hardware Abstraction Layer**
+Current milestone: **v0.2.1 – Hardware PWM Integration**
 
 Completed:
 
@@ -94,6 +167,9 @@ Completed:
 - Shared logging, configuration and timing utilities.
 - GPIO, PWM and I2C HAL implementations.
 - BME280 temperature measurement.
+- Hardware PWM integration using C-Periphery.
+- Custom Device Tree Overlay.
+- Buildroot integration.
 - Individual hardware functional tests.
 - Native and ARM64 cross-compilation using Makefile.
 

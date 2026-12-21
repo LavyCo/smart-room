@@ -24,7 +24,6 @@ TARGETS = $(BIN_DIR)/motiond \
 NATIVE_TESTS = $(BIN_DIR)/test_timing
 
 HARDWARE_TESTS = $(BIN_DIR)/test_gpio \
-                 $(BIN_DIR)/test_leds \
                  $(BIN_DIR)/test_pwm \
                  $(BIN_DIR)/test_pir \
                  $(BIN_DIR)/test_pir_events \
@@ -50,11 +49,8 @@ $(BIN_DIR)/test_timing: $(TEST_DIR)/test_timing.c common/timing.c include/timing
 $(BIN_DIR)/test_gpio: $(TEST_DIR)/test_gpio.c $(GPIO_SRC) $(GPIO_HDR) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< $(GPIO_SRC) -o $@ -lgpiod
 
-$(BIN_DIR)/test_leds: $(TEST_DIR)/test_leds.c $(GPIO_SRC) $(GPIO_HDR) | $(BIN_DIR)
-	$(CC) $(CFLAGS) $< $(GPIO_SRC) -o $@ -lgpiod
-
-$(BIN_DIR)/test_pwm: $(TEST_DIR)/test_pwm.c $(GPIO_SRC) $(GPIO_HDR) $(PWM_SRC) $(PWM_HDR) | $(BIN_DIR)
-	$(CC) $(CFLAGS) $< $(GPIO_SRC) $(PWM_SRC) -o $@ -lgpiod
+$(BIN_DIR)/test_pwm: $(TEST_DIR)/test_pwm.c $(PWM_SRC) $(PWM_HDR) | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(PWM_SRC) -o $@ -lperiphery
 
 $(BIN_DIR)/test_pir: $(TEST_DIR)/test_pir.c $(GPIO_SRC) $(GPIO_HDR) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< $(GPIO_SRC) -o $@ -lgpiod
