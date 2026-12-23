@@ -2,9 +2,9 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <errno.h>
-#include <signal.h>
 #include <sys/epoll.h>
 
+#include "signals.h"
 #include "gpio_hal.h"
 #include "logger.h"
 #include "ipc.h"
@@ -12,20 +12,15 @@
 #define MAX_EVENTS 1
 #define TIMEOUT_MS 1000
 
-static volatile sig_atomic_t stop_requested = 0;
 
-static void signal_handler(int signum)
-{
-    (void)signum;
-    stop_requested = 1;
-}
 
 int main(void)
 {
     GpioHandle pir = {0};
     struct epoll_event event = {0};
     struct epoll_event events[MAX_EVENTS];
-    struct sigaction sa = {0};
+   
+    
 
     int epoll_fd = -1;
     int ipc_fd = -1;
@@ -47,11 +42,7 @@ int main(void)
     logger_info("motiond started");
 
     /* Configure termination signals */
-    sa.sa_handler = signal_handler;
-    sigemptyset(&sa.sa_mask);
-
-    if (sigaction(SIGINT, &sa, NULL) < 0 ||
-        sigaction(SIGTERM, &sa, NULL) < 0)
+    if (signals_init() != 0)
     {
         logger_error("Signal configuration failed");
         goto cleanup;
@@ -94,7 +85,7 @@ int main(void)
     logger_info("PIR monitoring started");
 
     /* Main event loop */
-    while (!stop_requested)
+    while (!signals_stop_requested())
     {
         ready = epoll_wait(epoll_fd, events,
                            MAX_EVENTS, TIMEOUT_MS);
@@ -108,8 +99,8 @@ int main(void)
             goto cleanup;
         }
 
-        if (stop_requested)
-            break;
+        if (signals_stop_requested())
+             break;
 
         if (ready == 0)
             continue;

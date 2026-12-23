@@ -1,17 +1,16 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <errno.h>
-#include <signal.h>
 #include <sys/epoll.h>
 #include <sys/timerfd.h>
 #include <stdint.h>
 
+#include "signals.h"
 #include "logger.h"
 #include "config.h"
 #include "pwm_hal.h"
 #include "ipc.h"
 
-#define CONFIG_PATH "config/smart_room.conf"
 
 #define MAX_EVENTS 2
 #define TIMEOUT_MS 1000
@@ -40,13 +39,7 @@ typedef struct
 
 } LightingContext;
 
-static volatile sig_atomic_t stop_requested = 0;
 
-static void signal_handler(int signum)
-{
-    (void)signum;
-    stop_requested = 1;
-}
 static int set_light_state(PwmHandle *led1,
                            PwmHandle *led2,
                            LightState state,
@@ -157,22 +150,7 @@ static int init_config(LightingContext *ctx)
 
     return 0;
 }
-static int init_signals(void)
-{
-    struct sigaction sa = {0};
 
-    sa.sa_handler = signal_handler;
-    sigemptyset(&sa.sa_mask);
-
-    if (sigaction(SIGINT, &sa, NULL) < 0 ||
-        sigaction(SIGTERM, &sa, NULL) < 0)
-    {
-        logger_error("Signal configuration failed");
-        return -1;
-    }
-
-    return 0;
-}
 static int init_pwm(LightingContext *ctx)
 {
     if (pwm_hal_init(&ctx->led1, LED1_PWM_CHANNEL) != 0)
@@ -453,7 +431,7 @@ static int run_event_loop(LightingContext *ctx)
 
     logger_info("Lighting event loop started");
 
-    while (!stop_requested)
+    while (!signals_stop_requested())
     {
         ready = epoll_wait(ctx->epoll_fd,
                            events,
@@ -469,7 +447,7 @@ static int run_event_loop(LightingContext *ctx)
             return EXIT_FAILURE;
         }
 
-        if (stop_requested)
+        if (signals_stop_requested())
             break;
                 /* Handle IPC events first */
         for (int i = 0; i < ready; i++)
@@ -516,8 +494,11 @@ int main(void)
     if (init_config(&ctx) != 0)
         goto cleanup;
 
-    if (init_signals() != 0)
+    if (signals_init() != 0)
+    {
+        logger_error("Signal configuration failed");
         goto cleanup;
+    }
 
     if (init_pwm(&ctx) != 0)
         goto cleanup;
@@ -531,8 +512,6 @@ int main(void)
     if (init_epoll(&ctx) != 0)
         goto cleanup;
 
-    if (init_epoll(&ctx) != 0)
-        goto cleanup;
 
     result = run_event_loop(&ctx);
 

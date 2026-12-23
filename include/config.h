@@ -1,6 +1,7 @@
 #ifndef CONFIG_H
 #define CONFIG_H
 
+#define CONFIG_PATH "config/smart_room.conf"
 typedef struct {
     int inactivity_timeout_sec;
     int dim_duration_sec;

@@ -5,8 +5,15 @@ BIN_DIR = bin
 SRC_DIR = src
 TEST_DIR = tests
 
-COMMON_SRC = common/logger.c common/config.c common/timing.c
-COMMON_HDR = include/logger.h include/config.h include/timing.h
+COMMON_SRC = common/logger.c \
+             common/config.c \
+             common/timing.c \
+             common/signals.c
+
+COMMON_HDR = include/logger.h \
+             include/config.h \
+             include/timing.h \
+             include/signals.h
 
 GPIO_SRC = hal/gpio_hal.c
 GPIO_HDR = include/gpio_hal.h
@@ -55,6 +62,12 @@ $(BIN_DIR)/lightingd: $(SRC_DIR)/lightingd.c \
 	$(PWM_SRC) $(PWM_HDR) \
 	$(IPC_SRC) $(IPC_HDR) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< $(COMMON_SRC) $(PWM_SRC) $(IPC_SRC) -o $@ -lperiphery
+
+$(BIN_DIR)/temperatured: $(SRC_DIR)/temperatured.c \
+	$(COMMON_SRC) $(COMMON_HDR) \
+	$(GPIO_SRC) $(GPIO_HDR) \
+	$(I2C_SRC) $(I2C_HDR) | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(COMMON_SRC) $(GPIO_SRC) $(I2C_SRC) -o $@ -lgpiod -li2c
 
 $(BIN_DIR)/test_timing: $(TEST_DIR)/test_timing.c common/timing.c include/timing.h | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< common/timing.c -o $@
