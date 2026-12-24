@@ -24,6 +24,14 @@ typedef enum
     LIGHT_ON,
     LIGHT_DIM
 } LightState;
+
+typedef enum
+{
+    PIR_UNKNOWN = 0,
+    PIR_ACTIVE,
+    PIR_INACTIVE
+} PirState;
+
 typedef struct
 {
     SmartRoomConfig config;
@@ -32,6 +40,7 @@ typedef struct
     PwmHandle led2;
 
     LightState current_state;
+    PirState last_pir_state;
 
     int ipc_fd;
     int timer_fd;
@@ -183,7 +192,15 @@ static int init_ipc(LightingContext *ctx)
 
     if (ctx->ipc_fd < 0)
     {
-        logger_error("IPC receiver initialization failed");
+        if (errno == EADDRINUSE)
+        {
+            logger_error("IPC receiver name already in use");
+        }
+        else
+        {
+            logger_error("IPC receiver initialization failed");
+        }
+
         return -1;
     }
 
@@ -317,6 +334,10 @@ static int handle_ipc_event(LightingContext *ctx)
     {
         case IPC_MOTION_DETECTED:
 
+            /* Ignore repeated active reports */
+            if (ctx->last_pir_state == PIR_ACTIVE)
+                return 0;
+
             logger_info("Motion event received");
 
             if (stop_timer(ctx->timer_fd) != 0)
@@ -335,20 +356,28 @@ static int handle_ipc_event(LightingContext *ctx)
                 ctx->current_state = LIGHT_ON;
             }
 
+            ctx->last_pir_state = PIR_ACTIVE;
+
             break;
 
         case IPC_MOTION_INACTIVE:
+
+            /* Ignore repeated inactive reports */
+            if (ctx->last_pir_state == PIR_INACTIVE)
+                return 0;
 
             logger_info("Inactive event received");
 
             if (ctx->current_state == LIGHT_ON)
             {
                 if (start_timer(ctx->timer_fd,
-                    ctx->config.inactivity_timeout_sec) != 0)
+                                ctx->config.inactivity_timeout_sec) != 0)
                 {
                     return -1;
                 }
             }
+
+            ctx->last_pir_state = PIR_INACTIVE;
 
             break;
     }
@@ -480,10 +509,11 @@ static int run_event_loop(LightingContext *ctx)
 int main(void)
 {
     LightingContext ctx = {
-    .current_state = LIGHT_OFF,
-    .ipc_fd = -1,
-    .timer_fd = -1,
-    .epoll_fd = -1
+        .current_state = LIGHT_OFF,
+        .last_pir_state = PIR_UNKNOWN,
+        .ipc_fd = -1,
+        .timer_fd = -1,
+        .epoll_fd = -1
     };
 
     int result = EXIT_FAILURE;
@@ -500,11 +530,13 @@ int main(void)
         goto cleanup;
     }
 
+    if (init_ipc(&ctx) != 0)
+        goto cleanup;
+
+
     if (init_pwm(&ctx) != 0)
         goto cleanup;
 
-    if (init_ipc(&ctx) != 0)
-        goto cleanup;
 
     if (init_timer(&ctx) != 0)
         goto cleanup;

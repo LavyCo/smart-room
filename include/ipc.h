@@ -2,7 +2,9 @@
 #ifndef IPC_H
 #define IPC_H
 
-#define IPC_SOCKET_PATH "/tmp/smart_room_motion.sock"
+#ifndef IPC_SOCKET_NAME
+#define IPC_SOCKET_NAME "smart_room_motion"
+#endif
 
 typedef enum {
     IPC_MOTION_DETECTED = 1,

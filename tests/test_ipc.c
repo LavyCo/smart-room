@@ -2,9 +2,58 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "ipc.h"
+/* Verify receiver recovery after an unexpected crash */
+static int test_crash_recovery(int sender_fd)
+{
+    int status;
+    pid_t child = fork();
 
+    if (child < 0)
+        return -1;
+
+    if (child == 0)
+    {
+        if (ipc_receiver_init() < 0)
+            _exit(EXIT_FAILURE);
+
+        raise(SIGKILL);
+
+        _exit(EXIT_FAILURE);
+    }
+
+    while (waitpid(child, &status, 0) < 0)
+    {
+        if (errno != EINTR)
+            return -1;
+    }
+
+    if (!WIFSIGNALED(status) ||
+        WTERMSIG(status) != SIGKILL)
+    {
+        return -1;
+    }
+
+    int fd = ipc_receiver_init();
+
+    if (fd < 0)
+        return -1;
+
+    IpcEvent event;
+
+    int ok = ipc_send_event(sender_fd,
+                            IPC_MOTION_DETECTED) == 0 &&
+             ipc_receive_event(fd, &event) == 0 &&
+             event == IPC_MOTION_DETECTED;
+
+    ipc_receiver_close(fd);
+
+    return ok ? 0 : -1;
+}
 int main(void)
 {
     int sender_fd = -1;
@@ -30,6 +79,18 @@ int main(void)
     }
 
     printf("Test 1: Socket initialization - PASS\n");
+    /* Verify exclusive receiver ownership */
+    int duplicate = ipc_receiver_init();
+
+    if (duplicate >= 0 || errno != EADDRINUSE)
+    {
+        ipc_receiver_close(duplicate);
+
+        fprintf(stderr, "Duplicate receiver check failed\n");
+        goto cleanup;
+    }
+
+    printf("Duplicate receiver rejected - PASS\n");
 
     /* Test 2: Motion detected */
     if (ipc_send_event(sender_fd,
@@ -60,16 +121,26 @@ int main(void)
 
     printf("Test 4: Non-blocking receive - PASS\n");
 
+
     /* Test 5: Receiver unavailable */
     ipc_receiver_close(receiver_fd);
     receiver_fd = -1;
 
     if (ipc_send_event(sender_fd,
-                       IPC_MOTION_DETECTED) != -1 ||
-        errno != ENOENT)
+                    IPC_MOTION_DETECTED) != -1 ||
+        errno != ECONNREFUSED)
         goto cleanup;
 
     printf("Test 5: Receiver unavailable - PASS\n");
+
+    /* Test 6: Receiver crash recovery */
+    if (test_crash_recovery(sender_fd) != 0)
+    {
+        fprintf(stderr, "Receiver restart after SIGKILL failed\n");
+        goto cleanup;
+    }
+
+    printf("Test 6: Restart after SIGKILL with original sender - PASS\n");
 
     result = EXIT_SUCCESS;
 

@@ -3,16 +3,138 @@
 #include <unistd.h>
 #include <errno.h>
 #include <sys/epoll.h>
+#include <sys/timerfd.h>
+#include <stdint.h>
 
 #include "signals.h"
 #include "gpio_hal.h"
 #include "logger.h"
 #include "ipc.h"
 
-#define MAX_EVENTS 1
+#define MAX_EVENTS 2
 #define TIMEOUT_MS 1000
+#define SYNC_INTERVAL_SEC 1
 
+/* Send PIR event and track IPC communication errors */
+static void send_pir_event(int ipc_fd, IpcEvent event)
+{
+    static int last_error = 0;
 
+    if (ipc_send_event(ipc_fd, event) != 0)
+    {
+        int saved_errno = errno;
+
+        if (saved_errno != last_error)
+        {
+            logger_warning_errno("Failed to send PIR event",
+                                 saved_errno);
+
+            last_error = saved_errno;
+        }
+
+        return;
+    }
+
+    if (last_error != 0)
+    {
+        logger_info("IPC communication restored");
+        last_error = 0;
+    }
+}
+
+/* Synchronize the current PIR state with lightingd */
+static int sync_pir_state(GpioHandle *pir, int ipc_fd)
+{
+    int value;
+    IpcEvent event;
+
+    value = gpio_read(pir);
+
+    if (value < 0)
+    {
+        int saved_errno = errno;
+
+        logger_error_errno("Failed to read PIR state",
+                           saved_errno);
+        return -1;
+    }
+
+    event = (value == 1)
+            ? IPC_MOTION_DETECTED
+            : IPC_MOTION_INACTIVE;
+
+    send_pir_event(ipc_fd, event);
+
+    return 0;
+}
+/* Create and start periodic PIR synchronization timer */
+static int init_sync_timer(void)
+{
+    struct itimerspec timer = {0};
+    int fd;
+
+    fd = timerfd_create(CLOCK_MONOTONIC,
+                        TFD_NONBLOCK | TFD_CLOEXEC);
+
+    if (fd < 0)
+    {
+        logger_error_errno("Failed to create sync timer",
+                           errno);
+        return -1;
+    }
+
+    timer.it_value.tv_sec = SYNC_INTERVAL_SEC;
+    timer.it_interval.tv_sec = SYNC_INTERVAL_SEC;
+
+    if (timerfd_settime(fd, 0, &timer, NULL) < 0)
+    {
+        int saved_errno = errno;
+
+        close(fd);
+
+        logger_error_errno("Failed to start sync timer",
+                           saved_errno);
+        return -1;
+    }
+
+    logger_info("PIR synchronization timer initialized");
+
+    return fd;
+}
+
+/* Handle periodic PIR synchronization */
+static int handle_sync_timer(int timer_fd,
+                             GpioHandle *pir,
+                             int ipc_fd)
+{
+    uint64_t expirations;
+    ssize_t bytes_read;
+
+    bytes_read = read(timer_fd,
+                      &expirations,
+                      sizeof(expirations));
+
+    if (bytes_read < 0)
+    {
+        if (errno == EAGAIN || errno == EWOULDBLOCK ||
+            errno == EINTR)
+        {
+            return 0;
+        }
+
+        logger_error_errno("Failed to read sync timer",
+                           errno);
+        return -1;
+    }
+
+    if (bytes_read != sizeof(expirations))
+    {
+        logger_error("Invalid sync timer read");
+        return -1;
+    }
+
+    return sync_pir_state(pir, ipc_fd);
+}
 
 int main(void)
 {
@@ -24,6 +146,7 @@ int main(void)
 
     int epoll_fd = -1;
     int ipc_fd = -1;
+    int sync_timer_fd = -1;
     int gpio_fd;
     int ready;
     int motion_event;
@@ -63,6 +186,12 @@ int main(void)
         goto cleanup;
     }
 
+    /* Initialize periodic synchronization timer */
+    sync_timer_fd = init_sync_timer();
+
+    if (sync_timer_fd < 0)
+        goto cleanup;
+
     /* Initialize epoll */
     epoll_fd = epoll_create1(EPOLL_CLOEXEC);
 
@@ -81,6 +210,21 @@ int main(void)
         logger_error("epoll_ctl failed");
         goto cleanup;
     }
+    /* Register synchronization timer */
+    event.events = EPOLLIN;
+    event.data.fd = sync_timer_fd;
+
+    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD,
+                sync_timer_fd, &event) < 0)
+    {
+        logger_error_errno("Failed to register sync timer",
+                        errno);
+        goto cleanup;
+    }
+
+    /* Synchronize PIR state at startup */
+    if (sync_pir_state(&pir, ipc_fd) != 0)
+        goto cleanup;
 
     logger_info("PIR monitoring started");
 
@@ -88,66 +232,80 @@ int main(void)
     while (!signals_stop_requested())
     {
         ready = epoll_wait(epoll_fd, events,
-                           MAX_EVENTS, TIMEOUT_MS);
+                        MAX_EVENTS, TIMEOUT_MS);
 
         if (ready < 0)
         {
             if (errno == EINTR)
                 continue;
 
-            logger_error("epoll_wait failed");
+            logger_error_errno("epoll_wait failed", errno);
             goto cleanup;
         }
 
         if (signals_stop_requested())
-             break;
+            break;
 
-        if (ready == 0)
-            continue;
-
-        if (!(events[0].events & EPOLLIN))
+        /* Handle GPIO events first */
+        for (int i = 0; i < ready; i++)
         {
-            logger_error("Unexpected GPIO event");
-            goto cleanup;
-        }
-
-        motion_event = gpio_read_event(&pir);
-
-        if (motion_event == GPIO_EVENT_RISING)
-        {
-            logger_info("Motion detected");
-
-            if (ipc_send_event(ipc_fd,
-                            IPC_MOTION_DETECTED) != 0)
+            if (events[i].events & (EPOLLERR | EPOLLHUP))
             {
-                logger_warning("Failed to send motion event");
+                logger_error("epoll descriptor error");
+                goto cleanup;
+            }
+
+            if (events[i].data.fd != gpio_fd)
+                continue;
+
+            motion_event = gpio_read_event(&pir);
+
+            if (motion_event == GPIO_EVENT_RISING)
+            {
+                logger_info("Motion detected");
+
+                send_pir_event(ipc_fd, IPC_MOTION_DETECTED);
+            }
+            else if (motion_event == GPIO_EVENT_FALLING)
+            {
+                logger_info("PIR signal inactive");
+
+                send_pir_event(ipc_fd, IPC_MOTION_INACTIVE);
+            }
+            else
+            {
+                logger_error("GPIO event read failed");
+                goto cleanup;
             }
         }
-        else if (motion_event == GPIO_EVENT_FALLING)
-        {
-            logger_info("PIR signal inactive");
 
-            if (ipc_send_event(ipc_fd,
-                            IPC_MOTION_INACTIVE) != 0)
-            {
-                logger_warning("Failed to send inactive event");
-            }
-        }
-        else
+        /* Handle periodic synchronization */
+        for (int i = 0; i < ready; i++)
         {
-            logger_error("GPIO event read failed");
-            goto cleanup;
+            if (events[i].data.fd == sync_timer_fd)
+            {
+                if (handle_sync_timer(sync_timer_fd,
+                                    &pir,
+                                    ipc_fd) != 0)
+                {
+                    goto cleanup;
+                }
+            }
         }
     }
 
     result = EXIT_SUCCESS;
 
 cleanup:
-    ipc_sender_close(ipc_fd);
     if (epoll_fd >= 0)
         close(epoll_fd);
 
+    if (sync_timer_fd >= 0)
+        close(sync_timer_fd);
+
     gpio_close(&pir);
+
+    ipc_sender_close(ipc_fd);
 
     logger_info("motiond stopped");
     logger_close();

@@ -5,8 +5,33 @@
 #include <stdint.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <stddef.h>
 
 #include "ipc.h"
+
+
+/* Build Linux abstract Unix socket address */
+static socklen_t build_address(struct sockaddr_un *addr)
+{
+    static const char name[] = IPC_SOCKET_NAME;
+
+    _Static_assert(sizeof(name) > 1,
+                   "Empty IPC socket name");
+
+    _Static_assert(sizeof(name) <= sizeof(addr->sun_path),
+                   "IPC name too long");
+
+    addr->sun_family = AF_UNIX;
+
+    addr->sun_path[0] = '\0';
+
+    memcpy(addr->sun_path + 1,
+           name,
+           sizeof(name) - 1);
+
+    return offsetof(struct sockaddr_un, sun_path)
+           + sizeof(name);
+}
 
 int ipc_sender_init(void)
 {
@@ -18,6 +43,7 @@ int ipc_sender_init(void)
 int ipc_receiver_init(void)
 {
     struct sockaddr_un addr = {0};
+    socklen_t addr_len;
     int fd;
     int saved_errno;
 
@@ -28,12 +54,10 @@ int ipc_receiver_init(void)
     if (fd < 0)
         return -1;
 
-    addr.sun_family = AF_UNIX;
-
-    strcpy(addr.sun_path, IPC_SOCKET_PATH);
+    addr_len = build_address(&addr);
 
     if (bind(fd, (struct sockaddr *)&addr,
-             sizeof(addr)) < 0)
+             addr_len) < 0)
     {
         saved_errno = errno;
         close(fd);
@@ -47,6 +71,7 @@ int ipc_receiver_init(void)
 int ipc_send_event(int fd, IpcEvent event)
 {
     struct sockaddr_un addr = {0};
+    socklen_t addr_len;
     uint8_t message;
     ssize_t sent;
 
@@ -59,13 +84,11 @@ int ipc_send_event(int fd, IpcEvent event)
 
     message = (uint8_t)event;
 
-    addr.sun_family = AF_UNIX;
-
-    strcpy(addr.sun_path, IPC_SOCKET_PATH);
+    addr_len = build_address(&addr);
 
     sent = sendto(fd, &message, sizeof(message), 0,
                   (struct sockaddr *)&addr,
-                  sizeof(addr));
+                  addr_len);
 
     if (sent < 0)
         return -1;
@@ -123,8 +146,5 @@ void ipc_sender_close(int fd)
 void ipc_receiver_close(int fd)
 {
     if (fd >= 0)
-    {
         close(fd);
-        unlink(IPC_SOCKET_PATH);
-    }
 }

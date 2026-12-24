@@ -72,6 +72,7 @@ $(BIN_DIR)/temperatured: $(SRC_DIR)/temperatured.c \
 $(BIN_DIR)/test_timing: $(TEST_DIR)/test_timing.c common/timing.c include/timing.h | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< common/timing.c -o $@
 
+$(BIN_DIR)/test_ipc: CFLAGS += -DIPC_SOCKET_NAME='"smart_room_motion_test"'
 $(BIN_DIR)/test_ipc: $(TEST_DIR)/test_ipc.c $(IPC_SRC) $(IPC_HDR) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< $(IPC_SRC) -o $@
 
