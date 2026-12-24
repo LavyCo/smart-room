@@ -1,37 +1,63 @@
-
 # Smart Room – Embedded Linux
 
-## Overview
+**Current milestone: [v0.3.0](https://github.com/LavyCo/smart-room/tree/v0.3.0) · IPC resilience and PIR state synchronization**
 
-Smart Room is an embedded Linux application developed in C for Raspberry Pi 5, using Buildroot.
+Smart Room runs three C processes on a Raspberry Pi 5 with Buildroot. A PIR sensor controls two dimmable LEDs. A BME280 temperature sensor controls a relay-driven fan. The lighting and temperature loops run independently.
 
-The system provides automated lighting and temperature-based fan control using physical sensors and actuators.
+## Architecture
 
-## System Architecture
+```mermaid
+flowchart TD
+    PIR["PIR · GPIO17"] --> M["motiond"]
+    T["1 s synchronization timer"] --> M
+    M -->|"Unix datagrams"| L["lightingd"]
+    L --> P["RP1 PWM · channels 2 and 3"]
+    P --> A["LED 1"]
+    P --> B["LED 2"]
+    S["BME280 · I2C"] --> D["temperatured"]
+    D --> R["Relay · GPIO24"]
+    R --> F["Fan"]
+```
 
-The application is designed around three independent processes:
+### Lighting and recovery
 
-- `motiond` – Motion detection using a PIR sensor.
-- `lightingd` – Lighting control and automatic dimming.
-- `temperatured` – Temperature monitoring and fan control.
+- **`motiond`** reports GPIO edges immediately. It also reads the current PIR level at startup and once per second using a periodic `timerfd`. This lets a restarted receiver recover the current state even when the sensor produces no new edge.
+- **`lightingd`** binds the Linux abstract Unix datagram socket `@smart_room_motion` before initializing PWM. A second receiver fails before touching the LEDs. The kernel releases the address when the last reference to the socket closes. No socket file needs manual cleanup.
+- **IPC** uses nonblocking one-byte messages. When delivery fails, the sender keeps monitoring the PIR. It logs changes in the error code and reports the next successful send. This confirms that sending resumed. Physical LED behavior is checked separately.
 
-The planned architecture includes shared utilities, a Hardware Abstraction Layer (HAL), inter-process communication, and process supervision.
+```mermaid
+stateDiagram-v2
+    [*] --> OFF
+    OFF --> ON: Motion
+    ON --> ON: First inactive report starts timer
+    ON --> ON: Renewed motion cancels timer
+    ON --> DIM: Inactivity timeout
+    DIM --> ON: Motion
+    DIM --> OFF: Dim duration elapsed
+```
 
-## Technologies
+The receiver tracks the last PIR report separately from the three lighting states. It starts with an unknown PIR state and the lights off. Repeated inactive reports leave the running timer unchanged. An inactive report at startup leaves the lights off.
 
-- C
-- Embedded Linux
-- Buildroot
-- Raspberry Pi 5
-- GPIO / libgpiod
-- I2C / SMBus
-- BME280
-- Hardware PWM / C-Periphery 2.4.3
-- Device Tree Overlay
-- UNIX Domain Sockets
-- epoll / timerfd
-- Monit
-- Dialog
+### Temperature and fan control
+
+**`temperatured`** uses a periodic timer and two thresholds. At or above the high threshold it turns the fan on. At or below the low threshold it turns the fan off. Between thresholds it keeps the previous state to avoid rapid switching. If BME280 initialization or a reading fails, the daemon requests fan activation and retries sensor initialization on a later cycle.
+
+All three processes use shared logging and signal handling. `SIGINT` and `SIGTERM` request an orderly shutdown. Recovery tests in v0.3.0 used manual restarts.
+
+## Configuration
+
+Run the daemons from a working directory containing [config/smart_room.conf](config/smart_room.conf). Both controllers load this relative path at startup.
+
+| Setting | Repository value | Effect |
+|---|---:|---|
+| `inactivity_timeout_sec` | 900 | Wait 15 minutes after the PIR becomes inactive before dimming |
+| `dim_duration_sec` | 5 | Stay dimmed for 5 seconds before switching off |
+| `dim_brightness_percent` | 20 | Set both LEDs to 20% while dimmed |
+| `temperature_high` | 30 | Turn the fan on at 30 °C or above |
+| `temperature_low` | 25 | Turn the fan off at 25 °C or below |
+| `temperature_interval_sec` | 1 | Sample temperature every second |
+
+For a short bench test, set `inactivity_timeout_sec=15` in the target's configuration before starting `lightingd`. With no further motion, expect dimming about 15 seconds after the inactive report and switch-off about 5 seconds later.
 
 ## Project Structure
 
@@ -108,25 +134,53 @@ dtoverlay=smart-room-pwm
 
 The Buildroot board configuration and post-image script were updated to compile the overlay and include it in the boot partition automatically.
 
-## Build
+## Build and run
 
-### Native Build
+### Linux VM
+
+From the repository root, run the hardware-independent tests with GCC and Make.
 
 ```bash
-make clean
-make all tests
+make -B tests
 ./bin/test_timing
+./bin/test_ipc
 ```
 
-### Cross Compilation – Raspberry Pi 5
+The IPC test uses `@smart_room_motion_test` so it can run independently of the application receiver.
+
+### Cross-compile for Raspberry Pi 5
+
+Use a Buildroot toolchain with libgpiod, C-Periphery and libi2c in its target sysroot. Adjust the toolchain prefix to match your build.
 
 ```bash
-make clean
-
-make CROSS_COMPILE=$HOME/rpi-buildroot-2026.08/output/host/bin/aarch64-linux- all tests hardware-tests
+make -B CROSS_COMPILE="$HOME/rpi-buildroot-2026.08/output/host/bin/aarch64-linux-" \
+    BIN_DIR=bin-arm all tests hardware-tests
 ```
 
-Hardware tests require the Raspberry Pi 5 target and its configured hardware interfaces.
+Keep the ARM binaries in `bin-arm/` and the native test binaries in `bin/`. Copy the ARM binaries and configuration to the target, preserving the directory layout. The target needs the corresponding shared libraries and access to GPIO, PWM and I2C.
+
+### Run on the target
+
+Use a shell in the deployment directory. Stop any existing instances before starting the daemons. Run standalone hardware tests only while the corresponding hardware is free.
+
+```sh
+./bin-arm/test_ipc
+./bin-arm/lightingd &
+LIGHTING_PID=$!
+./bin-arm/motiond &
+MOTION_PID=$!
+./bin-arm/temperatured &
+TEMP_PID=$!
+grep '@smart_room_motion$' /proc/net/unix
+```
+
+To stop the three processes from the same shell, use the PIDs saved at startup.
+
+```sh
+kill -TERM "$MOTION_PID" && wait "$MOTION_PID"
+kill -TERM "$LIGHTING_PID" && wait "$LIGHTING_PID"
+kill -TERM "$TEMP_PID" && wait "$TEMP_PID"
+```
 
 ## Validation
 
@@ -157,92 +211,42 @@ Hardware tests require the Raspberry Pi 5 target and its configured hardware int
 
 All five functional PWM tests completed successfully with exit code 0.
 
-## Development Status
+### IPC and fault injection in v0.3.0
 
-Current milestone: **v0.2.1 – Hardware PWM Integration**
+The VM and Raspberry Pi 5 passed all seven IPC checks in [tests/test_ipc.c](tests/test_ipc.c). They cover initialization, rejection of a duplicate receiver, active and inactive messages, an empty nonblocking queue, an unavailable receiver and receiver restart after `SIGKILL` with the original sender.
 
-Completed:
+| Raspberry Pi 5 scenario | Observation |
+|---|---|
+| Normal operation and repeated reports (SYNC-01/02) | The LEDs completed the ON → DIM → OFF cycle. Exact transition times were not measured. |
+| Sender killed while lights were on (SYNC-03) | After manual restart, the sender reported inactivity. The LEDs dimmed and switched off without new motion. |
+| Receiver killed while the PIR was active (SYNC-04) | The LEDs stayed on during the outage, briefly switched off at startup and came back on without a new motion edge. |
+| Sender started first (SYNC-05–07) | One warning appeared during repeated identical failures. Once the receiver started, delivery resumed and the LEDs responded to the existing active state. |
+| Receiver queue full before motion (SYNC-09A) | The sender reported `EAGAIN` and continued monitoring. Sending resumed after the receiver continued. The LEDs stayed off. |
+| Orderly shutdown from OFF (SYNC-10) | Both lighting processes exited with status 0. GPIO17 was released, the socket disappeared after the receiver exited and both PWM channels were unexported. The temperature process remained running. |
 
-- Initial application structure.
-- Shared logging, configuration and timing utilities.
-- GPIO, PWM and I2C HAL implementations.
-- BME280 temperature measurement.
-- Hardware PWM integration using C-Periphery.
-- Custom Device Tree Overlay.
-- Buildroot integration.
-- Individual hardware functional tests.
-- Native and ARM64 cross-compilation using Makefile.
+### Known limitations
 
-Next milestone:
+- **Delayed activation after suspension (SYNC-08 and SYNC-09B).** After `SIGSTOP` and `SIGCONT` of either lighting process, the LEDs sometimes turned on after motion had ended, then dimmed and switched off. The observations are consistent with queued GPIO events or IPC messages. Event age was not measured.
+- **Hardware state during an outage.** Terminating a controller with `SIGKILL` can leave the LEDs or fan running until the controller restarts. A successful restart does not guarantee uninterrupted control.
+- **PIR wiring.** A single digital reading cannot reliably distinguish a disconnected PIR from a valid stable signal. Physical PIR disconnection testing is pending.
 
-- Application process implementation.
-- Inter-process communication.
-- Automatic lighting and temperature-based fan control.
-- Process supervision using Monit.
-- Configuration interface using Dialog.
-- Full system integration and validation.
+## Milestones
 
-## v0.2.2 - Motion Daemon & IPC Integration
+| Tag | Change |
+|---|---|
+| v0.1.0 | Project foundation |
+| v0.2.0 | GPIO, I2C and PWM hardware abstraction |
+| v0.2.1 | RP1 hardware PWM using C-Periphery |
+| v0.2.2 | Motion daemon and nonblocking Unix datagram IPC |
+| v0.2.3 | Lighting daemon, dimming and timer cancellation |
+| v0.2.4 | Temperature daemon, fan hysteresis and shared signal handling |
+| v0.3.0 | Abstract socket, periodic PIR synchronization, duplicate filtering and IPC recovery logging |
 
-### Implemented Features
+## Planned work
 
-- Motion daemon using GPIO edge events and epoll.
-- UNIX Domain Socket IPC using SOCK_DGRAM.
-- Non-blocking IPC communication.
-- SIGINT and SIGTERM handling.
-- Independent operation when the IPC receiver is unavailable.
-- Updated Makefile and IPC test programs.
-
-### Validation
-
-- Native IPC unit tests: 5/5 PASS.
-- ARM64 cross-compilation: PASS.
-- Raspberry Pi PIR event detection: PASS.
-- IPC communication between two processes: PASS.
-- Operation without an IPC receiver: PASS.
-- Graceful shutdown of both test processes: PASS.
-
-### Pending Implementation
-
-- Lighting daemon (lightingd).
-- Temperature daemon (temperatured).
-- Initial state synchronization and crash recovery.
-- Direct SIGTERM validation for motiond.
-- Monit and Dialog integration.
-- Buildroot application package integration.
-
-## v0.2.3 – Lighting Daemon Integration
-
-### Implemented
-
-- Modular lighting daemon with centralized resource management.
-- IPC communication between motiond and lightingd using Unix Domain Sockets.
-- Event-driven architecture using epoll and timerfd.
-- Hardware PWM control of two LEDs using C-Periphery.
-- Three lighting states: OFF, ON and DIM.
-- Configurable inactivity timeout, dim duration and brightness.
-- Timer cancellation and brightness restoration upon renewed motion.
-- Graceful shutdown using SIGINT and SIGTERM.
-
-### Validation
-
-Tested on Raspberry Pi 5:
-
-- Successful ARM64 cross-compilation.
-- Motion detection and LED activation.
-- Full ON → DIM → OFF lighting cycle.
-- Motion detection during full brightness and dimming.
-- Independent operation of lightingd after stopping motiond.
-- Process termination and IPC socket removal.
-
-### Pending
-
-- Initial motion state synchronization and crash recovery.
-- Temperature daemon and fan control integration.
-- Monit process supervision.
-- Dialog configuration interface.
-- Buildroot application package integration.
-
+- Integrate Monit with Buildroot for boot-time startup, process supervision and restart testing.
+- Evaluate a heartbeat for detecting a stalled event loop while the process still exists.
+- Complete application packaging, the Dialog configuration interface and remaining hardware fault tests.
 
 ## Version Management
 
