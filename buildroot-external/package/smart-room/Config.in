@@ -1,0 +1,18 @@
+config BR2_PACKAGE_SMART_ROOM
+    bool "smart-room"
+    depends on BR2_aarch64
+    depends on BR2_USE_MMU
+    depends on BR2_TOOLCHAIN_HAS_THREADS
+    depends on BR2_PACKAGE_LIBGPIOD
+    depends on BR2_PACKAGE_C_PERIPHERY
+    depends on BR2_PACKAGE_I2C_TOOLS
+    help
+      Smart Room automation system for Raspberry Pi 5.
+
+      Includes:
+        - motiond: PIR motion detection
+        - lightingd: Hardware PWM lighting control
+        - temperatured: Temperature monitoring and fan control
+
+      Uses Unix domain sockets for inter-process
+      communication and epoll-based event handling.

@@ -1,0 +1,5 @@
+menu "Smart Room"
+
+source "$BR2_EXTERNAL_SMARTROOM_PATH/package/smart-room/Config.in"
+
+endmenu

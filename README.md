@@ -46,7 +46,15 @@ All three processes use shared logging and signal handling. `SIGINT` and `SIGTER
 
 ## Configuration
 
-Run the daemons from a working directory containing [config/smart_room.conf](config/smart_room.conf). Both controllers load this relative path at startup.
+The configuration path depends on the build environment.
+
+| Build Environment | Configuration Path |
+|---|---|
+| Local development | `config/smart_room.conf` |
+| Buildroot package | `/etc/smart_room.conf` |
+
+The `SMART_ROOM_SYSTEM_CONFIG` compile-time flag selects
+the system-wide configuration path for Buildroot builds.
 
 | Setting | Repository value | Effect |
 |---|---:|---|
@@ -70,6 +78,7 @@ For a short bench test, set `inactivity_timeout_sec=15` in the target's configur
 - `tests/` – Test programs.
 - `overlays/` – Device Tree Overlay source files.
 - `Makefile` – Build configuration.
+- `buildroot-external/` – Custom Buildroot package and external tree integration.
 
 ## Hardware Mapping
 
@@ -133,6 +142,66 @@ dtoverlay=smart-room-pwm
 ```
 
 The Buildroot board configuration and post-image script were updated to compile the overlay and include it in the boot partition automatically.
+
+### Smart Room Buildroot Package
+
+Smart Room is integrated into Buildroot 2026.08 using
+the BR2_EXTERNAL mechanism and generic-package infrastructure.
+
+The package builds and installs all three application daemons
+using the Buildroot cross-compilation toolchain.
+
+#### Dependencies
+
+- libgpiod
+- c-periphery
+- i2c-tools
+
+#### Package configuration
+
+From the configured Buildroot directory:
+
+```bash
+make BR2_EXTERNAL="$HOME/smart-room/buildroot-external" menuconfig
+```
+
+Enable the package under:
+
+```text
+External options -> Smart Room -> smart-room
+```
+
+#### Build
+
+```bash
+make smart-room
+make
+```
+
+#### Rebuild after local source changes
+
+```bash
+make smart-room-rebuild
+make
+```
+
+#### Installed files
+
+| File | Purpose |
+|---|---|
+| `/usr/bin/motiond` | PIR motion detection |
+| `/usr/bin/lightingd` | Hardware PWM lighting control |
+| `/usr/bin/temperatured` | Temperature and fan control |
+| `/etc/smart_room.conf` | System configuration |
+
+The current development package uses local source synchronization.
+Git-based source retrieval is planned for release builds.
+
+Package compilation, target installation and root filesystem
+contents were verified on the development VM.
+
+Boot validation of the packaged image and automatic process
+startup remain pending.
 
 ## Build and run
 
@@ -246,7 +315,11 @@ The VM and Raspberry Pi 5 passed all seven IPC checks in [tests/test_ipc.c](test
 
 - Integrate Monit with Buildroot for boot-time startup, process supervision and restart testing.
 - Evaluate a heartbeat for detecting a stalled event loop while the process still exists.
-- Complete application packaging, the Dialog configuration interface and remaining hardware fault tests.
+- Implement the Dialog configuration interface.
+- Complete hardware disconnection and recovery tests.
+- Enable Git-based package source retrieval.
+- Provide a reproducible Buildroot configuration.
+- Validate the final standalone SD card image.
 
 ## Version Management
 
