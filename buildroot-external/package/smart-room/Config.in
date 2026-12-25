@@ -6,6 +6,7 @@ config BR2_PACKAGE_SMART_ROOM
     depends on BR2_PACKAGE_LIBGPIOD
     depends on BR2_PACKAGE_C_PERIPHERY
     depends on BR2_PACKAGE_I2C_TOOLS
+    select BR2_PACKAGE_MONIT
     help
       Smart Room automation system for Raspberry Pi 5.
 
@@ -16,3 +17,6 @@ config BR2_PACKAGE_SMART_ROOM
 
       Uses Unix domain sockets for inter-process
       communication and epoll-based event handling.
+
+      Monit provides automatic process supervision,
+      crash recovery and restart rate limiting.
