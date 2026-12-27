@@ -1,6 +1,6 @@
 # Smart Room – Embedded Linux
 
-**[v0.4.0](https://github.com/LavyCo/smart-room/tree/v0.4.0) · Automatic startup and per-process supervision with Monit**
+**[v0.5.0](https://github.com/LavyCo/smart-room/tree/v0.5.0) · Interactive configuration and live temperature monitoring**
 
 Smart Room runs three C processes on a Raspberry Pi 5 with Buildroot. A PIR sensor controls two dimmable LEDs. A BME280 temperature sensor controls a relay-driven fan. The lighting and temperature loops run independently.
 
@@ -74,12 +74,61 @@ the system-wide configuration path for Buildroot builds.
 
 The checked-in timeout is set for demonstrations. The 15 seconds start when the PIR reports inactivity. The LEDs switch off 5 seconds after dimming if no new motion arrives. For a 15-minute delay, use `900`. The daemons read these settings at startup.
 
+## Using the terminal interface
+
+Run `scripts/smart-room-ctl` with a POSIX shell and Dialog. The Pi tests used a temporary ARM64 deployment of Dialog, ncurses and the vt100 terminfo entry. Packaging the interface in the boot image is still pending.
+
+### Try the menus on a Linux VM
+
+From the repository root, use a private configuration copy. The script saves changes to that copy and skips service restarts. Missing Monit or sensor data is expected on the VM.
+
+```sh
+(
+    set -e
+    demo=$(mktemp -d)
+    trap 'rm -rf "$demo"' EXIT
+    cp config/smart_room.conf "$demo/settings.conf"
+    SMART_ROOM_CONFIG="$demo/settings.conf" \
+    SMART_ROOM_DIALOGRC="$PWD/config/smart_room.dialogrc" \
+        sh scripts/smart-room-ctl
+    cat "$demo/settings.conf"
+)
+```
+
+### Apply settings on the Pi
+
+Run as root with the three daemons already supervised. Build the daemons with `-DSMART_ROOM_SYSTEM_CONFIG` so they load `/etc/smart_room.conf`. With the tested temporary bundle in place, launch from the serial console with
+
+```sh
+ui=/tmp/smart-room-dialog
+TERM=vt100 LINES=24 COLUMNS=80 \
+LD_LIBRARY_PATH="$ui/lib" TERMINFO="$ui/terminfo" \
+DIALOG_BIN="$ui/bin/dialog" SMART_ROOM_DIALOGRC="$ui/smart_room.dialogrc" \
+SMART_ROOM_CONFIG=/etc/smart_room.conf "$ui/smart-room-ctl"
+```
+
+| Menu | Choices | Service restarted on Save |
+|---|---|---|
+| Lighting Settings | Inactivity 1–60 seconds or 1–15 minutes, dim duration 1–15 seconds, brightness 10–90% in steps of 10 | `lightingd` |
+| Temperature Settings | 10–40 °C in 0.5 °C steps, low strictly below high, sampling every 1–60 seconds | `temperatured` |
+
+**Apply Changes → Save** validates the complete candidate, replaces the file atomically and requests one restart through Monit. The UI checks the new PID, executable and monitoring status. Saving unchanged values or discarding edits leaves the services running. Restarting a controller briefly interrupts its output control.
+
+If verification fails, the script checks for external edits before attempting to restore the previous file. A restored file alone cannot confirm service recovery. If `/etc/smart_room.conf.apply/` remains, inspect its backup, the active file, Monit status and logs before retrying. The directory also prevents overlapping UI saves.
+
+### Read current temperature
+
+**System Status → Refresh** reads Monit and `/run/smart-room/temperature.state` independently. Only `temperatured` reads the BME280. It publishes a snapshot on tmpfs with the temperature, sensor status, fan command and reason, error count, last error, sample time, interval and PID. The fan command describes the relay request. There is no fan speed feedback.
+
+The UI checks process identity and flags samples older than three sampling intervals. The age calculation assumes continuous operation without suspend. The snapshot disappears on reboot and the daemon recreates it. A publication failure does not stop fan control.
+
 ## Project Structure
 
 - `src/` – Application processes.
 - `common/` – Shared utilities.
 - `hal/` – Hardware abstraction layer.
 - `include/` – Header files.
+- `scripts/` – Interactive terminal controls.
 - `config/` – Configuration files.
 - `tests/` – Test programs.
 - `overlays/` – Device Tree Overlay source files.
@@ -330,6 +379,17 @@ The VM and Raspberry Pi 5 passed all seven IPC checks in [tests/test_ipc.c](test
 | Pi, packaged image | Monit started before login. All three processes ran from `/usr/bin` and reported OK. Two logged cycles showed 15 seconds to DIM and 5 more to OFF. |
 | Pi, packaged stop | `S99monit stop` stopped the supervisor and all daemons. PID files, GPIO claims, exported PWM channels and the IPC address disappeared. |
 
+### v0.5.0 validation · 27 December 2026
+
+| Check | Observed result |
+|---|---|
+| VM tests | 20 runtime status checks and 13 save integration scenarios passed. Service failure and rollback used simulated services. |
+| Lighting on Pi | With 8 s inactivity and 3 s dimming, the log showed inactive at 02:18:33, DIM at 02:18:41 and OFF at 02:18:44. Dimming was visible at the configured 50%. |
+| Fan hysteresis | At 27.92 °C the fan stayed off during warming and on during cooling with 30/25 °C thresholds. With 25.5/23.5 °C thresholds it switched on at 25.56 °C and off at 23.41 °C. |
+| Sampling | 31 snapshots over 60 seconds produced 30 intervals of 2,000 ms with zero read errors in that run. |
+| Service isolation | Each settings change restarted only its controller. Three requested lighting restarts completed within 13 seconds and monitoring remained active. Automatic crash limits require separate testing. |
+| Cancel and restore | Cancelling preserved the file hash and PIDs. Restoring defaults reproduced all six numeric values. Whole-degree thresholds were saved as 30.0 and 25.0. |
+
 ### Known limitations
 
 - **Delayed activation after suspension (SYNC-08 and SYNC-09B).** After `SIGSTOP` and `SIGCONT` of either lighting process, the LEDs sometimes turned on after motion had ended, then dimmed and switched off. The observations are consistent with queued GPIO events or IPC messages. Event age was not measured.
@@ -348,13 +408,16 @@ The VM and Raspberry Pi 5 passed all seven IPC checks in [tests/test_ipc.c](test
 | v0.2.4 | Temperature daemon, fan hysteresis and shared signal handling |
 | v0.3.0 | Abstract socket, periodic PIR synchronization, duplicate filtering and IPC recovery logging |
 | [v0.4.0](https://github.com/LavyCo/smart-room/tree/v0.4.0) | Monit supervision, restart limits, BusyBox startup and orderly shutdown |
+| [v0.5.0](https://github.com/LavyCo/smart-room/tree/v0.5.0) | Dialog settings, selective Monit restarts and temperature snapshots |
 
 ## Planned work
 
 - Verify repeat start, restart, shutdown through rcK and a full lighting cycle before login with the computer and network disconnected.
 - Repeat fault injection with the packaged binaries.
 - Evaluate a heartbeat for detecting a stalled event loop while the process still exists.
-- Add a Dialog configuration interface and manual light and fan controls through the hardware-owning daemons.
+- Display PIR activity, lighting state and brightness in System Status.
+- Implement manual controls and automatic mode selection through the hardware-owning daemons.
+- Package the UI, Dialog, terminal data and keyboard configuration in Buildroot. Verify recovery on the packaged image.
 - Complete hardware disconnection and recovery tests.
 - Enable Git-based package source retrieval.
 - Provide a reproducible Buildroot configuration.
