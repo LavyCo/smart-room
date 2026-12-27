@@ -1,0 +1,7 @@
+# Smart Room - Dialog keyboard configuration
+
+# Increase value with UP
+bindkey rangebox UP ITEM_NEXT
+
+# Decrease value with DOWN
+bindkey rangebox DOWN ITEM_PREV

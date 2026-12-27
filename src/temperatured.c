@@ -7,12 +7,15 @@
 #include <unistd.h>
 #include <errno.h>
 #include <stdlib.h>
+#include <stdio.h>
 
 #include "signals.h"
 #include "logger.h"
 #include "config.h"
 #include "bme280.h"
 #include "gpio_hal.h"
+#include "timing.h"
+#include "runtime_state.h"
 
 
 #define MAX_EVENTS 1
@@ -26,6 +29,10 @@ typedef struct
     GpioHandle relay;
 
     bool fan_on;
+    bool sensor_failed;
+    bool publish_failed;
+
+    unsigned int read_errors;
 
     int timer_fd;
     int epoll_fd;
@@ -46,23 +53,7 @@ static bool fan_should_run(double temperature,
 
     return fan_on;
 }
-static bool get_fan_decision(Bme280Handle *sensor,
-                             bool fan_on,
-                             const SmartRoomConfig *config)
-{
-    double temperature;
 
-    if (bme280_read_temperature(sensor, &temperature) < 0)
-    {
-        logger_warning("Temperature read failed - forcing fan ON");
-
-        bme280_close(sensor);
-
-        return true;
-    }
-
-    return fan_should_run(temperature, fan_on, config);
-}
 static int set_fan_state(GpioHandle *relay,
                          bool *fan_on,
                          bool desired_on)
@@ -80,6 +71,112 @@ static int set_fan_state(GpioHandle *relay,
 
     return 0;
 }
+static int update_temperature(TemperatureContext *ctx)
+{
+    double t = 0;
+    int err = 0;
+
+    const char *reason = "fail_safe";
+    bool on = true;
+
+    char value[32] = "unavailable";
+    char state[320];
+
+    /* Initialize or read the temperature sensor */
+    errno = 0;
+
+    if (ctx->sensor.fd < 0 &&
+        bme280_init(&ctx->sensor) != 0)
+    {
+        err = errno ? errno : EIO;
+    }
+    else if (bme280_read_temperature(&ctx->sensor, &t) < 0)
+    {
+        err = errno ? errno : EIO;
+        bme280_close(&ctx->sensor);
+    }
+
+    /* Handle sensor failure or recovery */
+    if (err)
+    {
+        ctx->read_errors++;
+
+        if (!ctx->sensor_failed)
+        {
+            logger_warning_errno(
+                "Temperature unavailable - forcing fan ON",
+                err);
+        }
+
+        ctx->sensor_failed = true;
+    }
+    else
+    {
+        if (ctx->sensor_failed)
+            logger_info("Temperature sensor recovered");
+
+        ctx->sensor_failed = false;
+
+        on = fan_should_run(t,
+                            ctx->fan_on,
+                            &ctx->config);
+
+        if (t >= ctx->config.temperature_high)
+            reason = "high_temperature";
+        else if (t <= ctx->config.temperature_low)
+            reason = "low_temperature";
+        else
+            reason = "hysteresis";
+
+        snprintf(value, sizeof(value), "%.2f", t);
+    }
+
+    /* Apply fan control */
+    if (set_fan_state(&ctx->relay,
+                      &ctx->fan_on,
+                      on) != 0)
+    {
+        return -1;
+    }
+
+    /* Publish the current runtime state */
+    int64_t now = timing_now_ms();
+
+    int n = snprintf(state, sizeof(state),
+        "temperature=%s\n"
+        "sensor_ok=%d\n"
+        "fan_on=%d\n"
+        "fan_reason=%s\n"
+        "read_errors=%u\n"
+        "last_error=%d\n"
+        "last_update_ms=%lld\n"
+        "interval_sec=%d\n"
+        "pid=%ld\n",
+        value,
+        !err,
+        ctx->fan_on,
+        reason,
+        ctx->read_errors,
+        err,
+        (long long)now,
+        ctx->config.temperature_interval_sec,
+        (long)getpid());
+
+    bool failed =
+        now < 0 ||
+        n < 0 ||
+        (size_t)n >= sizeof(state) ||
+        runtime_state_write(
+            "/run/smart-room/temperature.state",
+            state) < 0;
+
+    if (failed && !ctx->publish_failed)
+        logger_warning("Temperature state publication failed");
+
+    ctx->publish_failed = failed;
+
+    return 0;
+}
 static int init_hardware(TemperatureContext *ctx)
 {
     if (gpio_init_output(&ctx->relay,
@@ -91,17 +188,9 @@ static int init_hardware(TemperatureContext *ctx)
 
     ctx->fan_on = false;
 
-    if (bme280_init(&ctx->sensor) != 0)
-    {
-        logger_warning("BME280 init failed - requesting fan ON");
-
-        return set_fan_state(&ctx->relay,
-                             &ctx->fan_on,
-                             true);
-    }
-
-    return 0;
+    return update_temperature(ctx);
 }
+
 static int init_timer(TemperatureContext *ctx)
 {
     struct itimerspec timer = {0};
@@ -170,7 +259,6 @@ static int handle_timer_event(TemperatureContext *ctx)
 {
     uint64_t expirations;
     ssize_t bytes;
-    bool desired_on;
 
     do
     {
@@ -189,27 +277,7 @@ static int handle_timer_event(TemperatureContext *ctx)
         return -1;
     }
 
-    if (ctx->sensor.fd < 0)
-    {
-        if (bme280_init(&ctx->sensor) != 0)
-        {
-            logger_warning("Sensor unavailable - keeping fan ON");
-
-            return set_fan_state(&ctx->relay,
-                                 &ctx->fan_on,
-                                 true);
-        }
-
-        logger_info("Temperature sensor recovered");
-    }
-
-    desired_on = get_fan_decision(&ctx->sensor,
-                                  ctx->fan_on,
-                                  &ctx->config);
-
-    return set_fan_state(&ctx->relay,
-                         &ctx->fan_on,
-                         desired_on);
+    return update_temperature(ctx);
 }
 static int run_event_loop(TemperatureContext *ctx)
 {
@@ -340,20 +408,7 @@ int main(void)
     if (init_epoll(&ctx) != 0)
         goto cleanup;
 
-    if (ctx.sensor.fd >= 0)
-    {
-        bool desired_on = get_fan_decision(
-            &ctx.sensor,
-            ctx.fan_on,
-            &ctx.config);
 
-        if (set_fan_state(&ctx.relay,
-                          &ctx.fan_on,
-                          desired_on) != 0)
-        {
-            goto cleanup;
-        }
-    }
 
     result = run_event_loop(&ctx);
 

@@ -27,12 +27,16 @@ I2C_HDR = include/i2c_hal.h include/bme280.h
 IPC_SRC = common/ipc.c
 IPC_HDR = include/ipc.h
 
+STATE_SRC = common/runtime_state.c
+STATE_HDR = include/runtime_state.h
+
 TARGETS = $(BIN_DIR)/motiond \
           $(BIN_DIR)/lightingd \
           $(BIN_DIR)/temperatured
 
 NATIVE_TESTS = $(BIN_DIR)/test_timing \
-               $(BIN_DIR)/test_ipc
+               $(BIN_DIR)/test_ipc \
+               $(BIN_DIR)/test_runtime_state
 
 HARDWARE_TESTS = $(BIN_DIR)/test_gpio \
                  $(BIN_DIR)/test_pwm \
@@ -66,11 +70,16 @@ $(BIN_DIR)/lightingd: $(SRC_DIR)/lightingd.c \
 $(BIN_DIR)/temperatured: $(SRC_DIR)/temperatured.c \
 	$(COMMON_SRC) $(COMMON_HDR) \
 	$(GPIO_SRC) $(GPIO_HDR) \
-	$(I2C_SRC) $(I2C_HDR) | $(BIN_DIR)
-	$(CC) $(CFLAGS) $< $(COMMON_SRC) $(GPIO_SRC) $(I2C_SRC) -o $@ -lgpiod -li2c
+	$(I2C_SRC) $(I2C_HDR) \
+	$(STATE_SRC) $(STATE_HDR) | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(COMMON_SRC) $(GPIO_SRC) $(I2C_SRC) $(STATE_SRC) -o $@ -lgpiod -li2c
 
 $(BIN_DIR)/test_timing: $(TEST_DIR)/test_timing.c common/timing.c include/timing.h | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< common/timing.c -o $@
+
+$(BIN_DIR)/test_runtime_state: $(TEST_DIR)/test_runtime_state.c \
+	$(STATE_SRC) $(STATE_HDR) | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(STATE_SRC) -o $@
 
 $(BIN_DIR)/test_ipc: CFLAGS += -DIPC_SOCKET_NAME='"smart_room_motion_test"'
 $(BIN_DIR)/test_ipc: $(TEST_DIR)/test_ipc.c $(IPC_SRC) $(IPC_HDR) | $(BIN_DIR)

@@ -1,0 +1,1288 @@
+#!/bin/sh
+
+# Smart Room - Embedded Linux
+# Interactive control and configuration interface
+
+APP_TITLE="Smart Room - Embedded Linux"
+DIALOG_BIN="${DIALOG_BIN:-dialog}"
+CONFIG_FILE="${SMART_ROOM_CONFIG:-/etc/smart_room.conf}"
+DIALOGRC="${SMART_ROOM_DIALOGRC:-/etc/smart_room.dialogrc}"
+export DIALOGRC
+
+MONIT_BIN="${MONIT_BIN:-monit}"
+MONIT_CONFIG="${MONIT_CONFIG:-/etc/monitrc}"
+
+# Display a dialog window
+run_dialog() {
+    "$DIALOG_BIN" \
+        --ascii-lines \
+        --backtitle "$APP_TITLE" \
+        "$@"
+}
+
+# Display an informational message
+show_message() {
+    run_dialog \
+        --title "$1" \
+        --msgbox "$2" \
+        10 60
+}
+
+# Check application requirements
+check_requirements() {
+    if ! command -v "$DIALOG_BIN" >/dev/null 2>&1; then
+        echo "Error: dialog is not installed." >&2
+        return 1
+    fi
+
+    if [ ! -r "$CONFIG_FILE" ]; then
+        echo "Error: Cannot read $CONFIG_FILE" >&2
+        return 1
+    fi
+
+    return 0
+}
+
+# Load Smart Room configuration from file
+load_config() {
+    config_values=$(awk -F= '
+        BEGIN {
+            keys[1] = "inactivity_timeout_sec"
+            keys[2] = "dim_duration_sec"
+            keys[3] = "dim_brightness_percent"
+            keys[4] = "temperature_high"
+            keys[5] = "temperature_low"
+            keys[6] = "temperature_interval_sec"
+
+            for (i = 1; i <= 6; i++)
+                allowed[keys[i]] = 1
+        }
+
+        /^#/ || /^$/ {
+            next
+        }
+
+        {
+            if (NF != 2 || !($1 in allowed) ||
+                $2 == "" || seen[$1]++) {
+                invalid = 1
+                exit 1
+            }
+
+            if ($1 == "temperature_high" ||
+                $1 == "temperature_low") {
+                if ($2 !~ /^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$/) {
+                    invalid = 1
+                    exit 1
+                }
+            } else if ($2 !~ /^[0-9]+$/) {
+                invalid = 1
+                exit 1
+            }
+
+            values[$1] = $2
+        }
+
+        END {
+            if (invalid)
+                exit 1
+
+            for (i = 1; i <= 6; i++) {
+                if (!(keys[i] in values))
+                    exit 1
+            }
+
+            for (i = 1; i <= 6; i++)
+                print values[keys[i]]
+        }
+    ' "$CONFIG_FILE") || return 1
+
+    INACTIVITY_TIMEOUT=$(printf '%s\n' "$config_values" | sed -n '1p')
+    DIM_DURATION=$(printf '%s\n' "$config_values" | sed -n '2p')
+    DIM_BRIGHTNESS=$(printf '%s\n' "$config_values" | sed -n '3p')
+    TEMP_HIGH=$(printf '%s\n' "$config_values" | sed -n '4p')
+    TEMP_LOW=$(printf '%s\n' "$config_values" | sed -n '5p')
+    TEMP_INTERVAL=$(printf '%s\n' "$config_values" | sed -n '6p')
+
+    return 0
+}
+
+# Validate edited settings before saving
+# Temperature values are represented in tenths of a degree
+validate_settings() {
+    [ "$#" -eq 4 ] || return 1
+
+    # Accept positive integers without leading zeros
+    for number in "$2" "$3" "$4"; do
+        case "$number" in
+            ''|*[!0-9]*|0*|????*)
+                return 1
+                ;;
+        esac
+    done
+
+    case "$1" in
+        lighting)
+            [ "$2" -le 900 ] &&
+            { [ "$2" -le 60 ] || [ "$(($2 % 60))" -eq 0 ]; } &&
+            [ "$3" -le 15 ] &&
+            [ "$4" -le 90 ] &&
+            [ "$(($4 % 10))" -eq 0 ]
+            ;;
+
+        temperature)
+            [ "$2" -le 400 ] &&
+            [ "$3" -ge 100 ] &&
+            [ "$2" -gt "$3" ] &&
+            [ "$(($2 % 5))" -eq 0 ] &&
+            [ "$(($3 % 5))" -eq 0 ] &&
+            [ "$4" -le 60 ]
+            ;;
+
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# Atomically save validated Smart Room settings
+save_settings() (
+    # Validate requested changes
+    validate_settings "$@" || exit 1
+
+    target=$CONFIG_FILE
+
+    # Require a regular configuration file
+    [ -f "$target" ] && [ ! -L "$target" ] || exit 1
+
+    # Detect configuration changes since loading
+    expected=$config_values
+
+    load_config &&
+        [ "$config_values" = "$expected" ] || exit 1
+
+    # Create temporary file in the same directory
+    tmp=$(mktemp "$target.tmp.XXXXXX") || exit 1
+
+    # Clean up temporary files on exit
+    trap 'rm -f "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+
+    case "$1" in
+        lighting)
+            sed \
+                -e "s/^inactivity_timeout_sec=.*/inactivity_timeout_sec=$2/" \
+                -e "s/^dim_duration_sec=.*/dim_duration_sec=$3/" \
+                -e "s/^dim_brightness_percent=.*/dim_brightness_percent=$4/" \
+                "$target" > "$tmp" || exit 1
+            ;;
+
+        temperature)
+            sed \
+                -e "s/^temperature_high=.*/temperature_high=$(format_temperature "$2")/" \
+                -e "s/^temperature_low=.*/temperature_low=$(format_temperature "$3")/" \
+                -e "s/^temperature_interval_sec=.*/temperature_interval_sec=$4/" \
+                "$target" > "$tmp" || exit 1
+            ;;
+    esac
+
+    # Reload and validate the complete temporary configuration
+    CONFIG_FILE=$tmp
+
+    load_config || exit 1
+
+    validate_settings lighting \
+        "$INACTIVITY_TIMEOUT" \
+        "$DIM_DURATION" \
+        "$DIM_BRIGHTNESS" || exit 1
+
+    pair=$(LC_ALL=C awk \
+        -v h="$TEMP_HIGH" \
+        -v l="$TEMP_LOW" '
+        BEGIN {
+            if (l < 10 || h > 40 || l >= h ||
+                h * 2 != int(h * 2) ||
+                l * 2 != int(l * 2))
+                exit 1
+
+            printf "%d %d", h * 10, l * 10
+        }
+    ') || exit 1
+
+    validate_settings temperature \
+        "${pair% *}" \
+        "${pair#* }" \
+        "$TEMP_INTERVAL" || exit 1
+
+    # Restore the intended configuration permissions
+    chmod 0644 "$tmp" || exit 1
+
+    # Atomically replace the original configuration
+    mv -fT "$tmp" "$target" || exit 1
+)
+# Check whether edited settings differ from loaded values
+settings_changed() {
+    case "$1" in
+        lighting)
+            [ "$NEW_TIMEOUT" != "$INACTIVITY_TIMEOUT" ] ||
+            [ "$NEW_DIM_DURATION" != "$DIM_DURATION" ] ||
+            [ "$NEW_DIM_BRIGHTNESS" != "$DIM_BRIGHTNESS" ]
+            ;;
+
+        temperature)
+            [ "$NEW_TEMP_HIGH" != "$ORIGINAL_TEMP_HIGH" ] ||
+            [ "$NEW_TEMP_LOW" != "$ORIGINAL_TEMP_LOW" ] ||
+            [ "$NEW_TEMP_INTERVAL" != "$TEMP_INTERVAL" ]
+            ;;
+
+        *)
+            return 1
+            ;;
+    esac
+}
+# Confirm discarding unsaved changes
+confirm_discard() {
+    if ! settings_changed "$1"; then
+        return 0
+    fi
+
+    run_dialog \
+        --title "Unsaved Changes" \
+        --defaultno \
+        --yes-label "Discard" \
+        --no-label "Keep Editing" \
+        --yesno "You have unsaved changes.\n\nDiscard these changes?" \
+        11 58
+}
+# Map configuration settings to their responsible service
+get_settings_service() {
+    case "$1" in
+        lighting)
+            printf '%s\n' "lightingd"
+            ;;
+
+        temperature)
+            printf '%s\n' "temperatured"
+            ;;
+
+        *)
+            return 1
+            ;;
+    esac
+}
+# Check whether the active system configuration is in use
+is_system_config() {
+    [ "$CONFIG_FILE" = "/etc/smart_room.conf" ] &&
+    [ -f "$CONFIG_FILE" ] &&
+    [ ! -L "$CONFIG_FILE" ]
+}
+# Retrieve and validate the running service PID
+get_service_pid() (
+    case "$1" in
+        lightingd|temperatured)
+            service="$1"
+            ;;
+        *)
+            exit 1
+            ;;
+    esac
+
+    pid_file="/run/$service.pid"
+
+    [ -r "$pid_file" ] || exit 1
+
+    service_pid=$(cat "$pid_file" 2>/dev/null) || exit 1
+
+    case "$service_pid" in
+        ''|0|*[!0-9]*)
+            exit 1
+            ;;
+    esac
+
+    executable=$(readlink "/proc/$service_pid/exe" \
+        2>/dev/null) || exit 1
+
+    [ "$executable" = "/usr/bin/$service" ] || exit 1
+
+    printf '%s\n' "$service_pid"
+)
+# Verify that Monit reports a healthy and monitored service
+verify_service() (
+    case "$1" in
+        lightingd|temperatured)
+            service="$1"
+            ;;
+        *)
+            exit 1
+            ;;
+    esac
+
+    service_pid=$(get_service_pid "$service") || exit 1
+
+    service_output=$("$MONIT_BIN" -B \
+        -c "$MONIT_CONFIG" status "$service" \
+        2>/dev/null) || exit 1
+
+    printf '%s\n' "$service_output" |
+        awk -v expected_pid="$service_pid" '
+            $1 == "status" && $2 == "OK" && NF == 2 {
+                healthy = 1
+            }
+
+            $1 == "monitoring" &&
+            $2 == "status" &&
+            $3 == "Monitored" {
+                monitored = 1
+            }
+
+            $1 == "pid" && $2 == expected_pid {
+                matching_pid = 1
+            }
+
+            END {
+                if (!healthy || !monitored || !matching_pid)
+                    exit 1
+            }
+        '
+)
+# Confirm, save and apply edited configuration
+apply_settings() {
+    settings_type="$1"
+    settings_preview="$2"
+
+    # Avoid unnecessary writes and service restarts
+    if ! settings_changed "$settings_type"; then
+        show_message "Settings" \
+            "No changes detected."
+        return 1
+    fi
+
+    # Ask the user to confirm the changes
+    if ! run_dialog \
+        --title "Apply Changes" \
+        --defaultno \
+        --no-collapse \
+        --cr-wrap \
+        --yes-label "Save" \
+        --no-label "Cancel" \
+        --yesno "$settings_preview" \
+        15 65; then
+        return 1
+    fi
+
+    # Display progress for the active system configuration
+    if is_system_config; then
+        run_dialog \
+            --title "Applying Settings" \
+            --infobox \
+            "Saving configuration and restarting service...\n\nPlease wait." \
+            8 60
+    fi
+
+    save_result=0
+
+    case "$settings_type" in
+        lighting)
+            save_and_apply lighting \
+                "$NEW_TIMEOUT" \
+                "$NEW_DIM_DURATION" \
+                "$NEW_DIM_BRIGHTNESS" ||
+                save_result=$?
+            ;;
+
+        temperature)
+            save_and_apply temperature \
+                "$NEW_TEMP_HIGH" \
+                "$NEW_TEMP_LOW" \
+                "$NEW_TEMP_INTERVAL" ||
+                save_result=$?
+            ;;
+
+        *)
+            return 1
+            ;;
+    esac
+
+    # Report the operation result
+    case "$save_result" in
+        0)
+            if is_system_config; then
+                show_message "Settings Applied" \
+                    "Configuration saved successfully.\n\nService restarted and verified."
+            else
+                show_message "Settings Saved" \
+                    "Configuration saved successfully."
+            fi
+
+            return 0
+            ;;
+
+        1)
+            show_message "Save Error" \
+                "Unable to save configuration.\n\nCheck values, permissions, service status or external changes."
+
+            return 1
+            ;;
+
+        4)
+            show_message "Service Recovery Required" \
+                "Original configuration restored.\n\nService recovery could not be verified.\nPlease check System Status."
+
+            return 1
+            ;;
+
+        5)
+            show_message "Recovery Required" \
+                "Unable to complete the operation safely.\n\nCheck the configuration and recovery files."
+
+            return 1
+            ;;
+
+        6)
+            show_message "Configuration Busy" \
+                "Cannot start a configuration update.\n\nCheck permissions or pending recovery files."
+
+            return 1
+            ;;
+
+        7)
+            show_message "Changes Reverted" \
+                "Unable to apply new settings.\n\nOriginal configuration restored and service restarted successfully."
+
+            return 1
+            ;;
+
+        *)
+            show_message "Unexpected Error" \
+                "An unexpected configuration error occurred."
+
+            return 1
+            ;;
+    esac
+}
+# Restart a Smart Room service through Monit
+# Return codes:
+# 0 - Restart verified successfully
+# 1 - Preconditions failed
+# 2 - Monit restart command failed
+# 3 - Restart verification timed out
+restart_service() (
+    # Only restart services for the active configuration
+    is_system_config || exit 1
+
+    # Restrict restart operations to supported services
+    case "$1" in
+        lightingd|temperatured)
+            svc=$1
+            ;;
+        *)
+            exit 1
+            ;;
+    esac
+
+    # Verify the currently running service
+    old=$(get_service_pid "$svc") || exit 1
+
+    verify_service "$svc" || exit 1
+
+    # Request a single restart through Monit
+    "$MONIT_BIN" -B -c "$MONIT_CONFIG" \
+        restart "$svc" >/dev/null 2>&1 || exit 2
+
+    # Wait for a new healthy and monitored process
+    tries=0
+
+    while [ "$tries" -lt 15 ]; do
+
+        sleep 1
+
+        tries=$((tries + 1))
+
+        if new=$(get_service_pid "$svc") &&
+           [ "$new" != "$old" ] &&
+           verify_service "$svc" &&
+           [ "$(get_service_pid "$svc")" = "$new" ]; then
+
+            exit 0
+        fi
+
+    done
+
+    exit 3
+)
+# Save settings and apply them to the active service
+# Return codes:
+# 0 - Settings saved successfully
+# 1 - Validation or preparation failed
+# 4 - Configuration restored, service recovery pending
+# 5 - Manual recovery required
+# 6 - Configuration transaction already exists
+# 7 - Configuration and service recovered successfully
+save_and_apply() (
+    target=$CONFIG_FILE
+
+    service=$(get_settings_service "$1") || exit 1
+
+    # Test configurations must never restart services
+    if [ "$target" != /etc/smart_room.conf ]; then
+        save_settings "$@" || exit 1
+        exit 0
+    fi
+
+    # Verify the active configuration and service
+    is_system_config &&
+        verify_service "$service" || exit 1
+
+    # Create a private transaction directory
+    umask 077
+
+    tx="$target.apply"
+
+    mkdir "$tx" || exit 6
+
+    keep=0
+
+    # Remove temporary files unless recovery is required
+    trap 'if [ "$keep" = 0 ]; then rm -rf "$tx"; fi' EXIT
+    trap 'exit 5' HUP INT TERM
+
+    # Preserve the original configuration
+    cp -p "$target" "$tx/before" || exit 1
+
+    # Prepare a separate configuration candidate
+    cp -p "$tx/before" "$tx/next" || exit 1
+
+    # Reuse the existing validation and save mechanism
+    CONFIG_FILE="$tx/next" save_settings "$@" || exit 1
+
+    CONFIG_FILE=$target
+
+    # Preserve the exact expected configuration
+    cp "$tx/next" "$tx/expected" || exit 1
+
+    # Detect external changes before installation
+    is_system_config &&
+        cmp -s "$target" "$tx/before" || exit 1
+
+       # Record the original process before installation
+    original_pid=$(get_service_pid "$service") || exit 1
+
+    # Preserve recovery files from this point
+    keep=1
+
+    # Atomically install the new configuration
+    mv -fT "$tx/next" "$target" || exit 5
+
+    # Restart and verify the responsible service
+    if restart_service "$service"; then
+
+        is_system_config &&
+            cmp -s "$target" "$tx/expected" || exit 5
+
+        keep=0
+        exit 0
+    fi
+
+    # Avoid overwriting external configuration changes
+    is_system_config &&
+        cmp -s "$target" "$tx/expected" || exit 5
+
+    # Restore the original configuration atomically
+    cp -p "$tx/before" "$tx/restore" || exit 5
+
+    mv -fT "$tx/restore" "$target" || exit 5
+
+        # Verify the restored configuration
+    cmp -s "$target" "$tx/before" || exit 5
+
+    # Check whether a replacement process exists
+    current_pid=$(get_service_pid "$service") || exit 4
+
+    # Avoid another restart if the original PID remains
+    [ "$current_pid" != "$original_pid" ] || exit 4
+
+    # Attempt one controlled recovery with original settings
+    restart_service "$service" || exit 4
+
+    # Verify that the original configuration remains intact
+    cmp -s "$target" "$tx/before" || exit 5
+
+    keep=0
+
+    exit 7
+)
+
+# Select an integer value within a predefined range
+select_range() {
+    RANGE_VALUE=$(run_dialog \
+        --stdout \
+        --title "$1" \
+        --ok-label "Select" \
+        --cancel-label "Back" \
+        --rangebox "$2\n\nUP / +     Increase\nDOWN / -   Decrease" \
+        15 62 "$3" "$4" "$5")
+
+    RANGE_STATUS=$?
+
+    case "$RANGE_STATUS" in
+        0)
+            return 0
+            ;;
+        1|255)
+            return 1
+            ;;
+        *)
+            show_message "Dialog Error" \
+                "Unable to display the range selector."
+            return 1
+            ;;
+    esac
+}
+
+# Select dim brightness in steps of 10 percent
+select_brightness() {
+    BRIGHTNESS_VALUE=$(run_dialog \
+        --stdout \
+        --title "Dim Brightness" \
+        --default-item "$1" \
+        --ok-label "Select" \
+        --cancel-label "Back" \
+        --no-tags \
+        --menu "Select dim brightness:" \
+        17 50 9 \
+        90 "90%" \
+        80 "80%" \
+        70 "70%" \
+        60 "60%" \
+        50 "50%" \
+        40 "40%" \
+        30 "30%" \
+        20 "20%" \
+        10 "10%")
+
+    BRIGHTNESS_STATUS=$?
+
+    case "$BRIGHTNESS_STATUS" in
+        0)
+            return 0
+            ;;
+        1|255)
+            return 1
+            ;;
+        *)
+            show_message "Dialog Error" \
+                "Unable to display brightness settings."
+            return 1
+            ;;
+    esac
+}
+
+# Select inactivity timeout in seconds or minutes
+select_timeout() {
+    current_timeout="$1"
+
+    if [ "$current_timeout" -le 60 ]; then
+        default_mode=1
+    else
+        default_mode=2
+    fi
+
+    timeout_mode=$(run_dialog \
+        --stdout \
+        --title "Inactivity Timeout" \
+        --default-item "$default_mode" \
+        --ok-label "Select" \
+        --cancel-label "Back" \
+        --menu "Select the timeout mode:" \
+        13 62 2 \
+        1 "Test Mode     (1-60 seconds)" \
+        2 "Normal Mode   (1-15 minutes)")
+
+    timeout_result=$?
+
+    case "$timeout_result" in
+        0)
+            ;;
+        1|255)
+            return 1
+            ;;
+        *)
+            show_message "Dialog Error" \
+                "Unable to display timeout modes."
+            return 1
+            ;;
+    esac
+
+    case "$timeout_mode" in
+        1)
+            if [ "$current_timeout" -ge 1 ] &&
+               [ "$current_timeout" -le 60 ]; then
+                default_seconds="$current_timeout"
+            else
+                default_seconds=15
+            fi
+
+            if select_range \
+                "Test Mode - Inactivity Timeout" \
+                "Select timeout in seconds (1-60):" \
+                1 60 "$default_seconds"; then
+
+                TIMEOUT_VALUE="$RANGE_VALUE"
+                return 0
+            fi
+            ;;
+
+        2)
+            default_minutes=$(awk -v sec="$current_timeout" \
+                'BEGIN {
+                    if (sec >= 60 && sec <= 900 && sec % 60 == 0)
+                        print sec / 60
+                    else
+                        print 15
+                }')
+
+            if select_range \
+                "Normal Mode - Inactivity Timeout" \
+                "Select timeout in minutes (1-15):" \
+                1 15 "$default_minutes"; then
+
+                TIMEOUT_VALUE=$((RANGE_VALUE * 60))
+                return 0
+            fi
+            ;;
+    esac
+
+    return 1
+}
+
+# Format timeout for human-readable display
+format_timeout() {
+    awk -v seconds="$1" 'BEGIN {
+        if (seconds >= 60 && seconds % 60 == 0)
+            printf "%d min", seconds / 60
+        else
+            printf "%d sec", seconds
+    }'
+}
+
+# Edit lighting settings using range selectors
+show_lighting_settings() {
+    if ! load_config; then
+        show_message "Configuration Error" \
+            "Failed to load Smart Room configuration."
+        return 1
+    fi
+
+    NEW_TIMEOUT="$INACTIVITY_TIMEOUT"
+    NEW_DIM_DURATION="$DIM_DURATION"
+    NEW_DIM_BRIGHTNESS="$DIM_BRIGHTNESS"
+
+    lighting_choice=1
+
+    while true; do
+
+        lighting_choice=$(run_dialog \
+            --stdout \
+            --title "Lighting Settings" \
+            --default-item "$lighting_choice" \
+            --ok-label "Select" \
+            --cancel-label "Back" \
+            --menu "Select a lighting parameter:" \
+            17 65 5 \
+            1 "Inactivity timeout    : $(format_timeout "$NEW_TIMEOUT")" \
+            2 "Dim duration          : $NEW_DIM_DURATION sec" \
+            3 "Dim brightness        : $NEW_DIM_BRIGHTNESS%" \
+            4 "Apply Changes" \
+            5 "Back")
+
+        lighting_result=$?
+
+        case "$lighting_result" in
+            0)
+                ;;
+            1|255)
+                if confirm_discard lighting; then
+                    return 0
+                fi
+
+                lighting_choice=1
+                continue
+                ;;
+            *)
+                return 1
+                ;;
+        esac
+
+        case "$lighting_choice" in
+            1)
+                if select_timeout "$NEW_TIMEOUT"; then
+                    NEW_TIMEOUT="$TIMEOUT_VALUE"
+                fi
+                ;;
+
+            2)
+                if select_range \
+                    "Dim Duration" \
+                    "Select dim duration in seconds (1-15):" \
+                    1 15 "$NEW_DIM_DURATION"; then
+
+                    NEW_DIM_DURATION="$RANGE_VALUE"
+                fi
+                ;;
+
+            3)
+                if select_brightness "$NEW_DIM_BRIGHTNESS"; then
+                    NEW_DIM_BRIGHTNESS="$BRIGHTNESS_VALUE"
+                fi
+                ;;
+
+            4)
+                lighting_preview=$(printf \
+                    'Inactivity timeout : %s -> %s\nDim duration       : %s -> %s sec\nDim brightness     : %s%% -> %s%%\n\nSave these changes?' \
+                    "$(format_timeout "$INACTIVITY_TIMEOUT")" \
+                    "$(format_timeout "$NEW_TIMEOUT")" \
+                    "$DIM_DURATION" "$NEW_DIM_DURATION" \
+                    "$DIM_BRIGHTNESS" "$NEW_DIM_BRIGHTNESS")
+
+                if apply_settings lighting "$lighting_preview"; then
+                    return 0
+                fi
+                ;;
+
+            5)
+                if confirm_discard lighting; then
+                    return 0
+                fi
+                ;;
+        esac
+    done
+}
+
+# Edit temperature settings with dynamic threshold limits
+show_temperature_settings() {
+    if ! load_config; then
+        show_message "Configuration Error" \
+            "Failed to load Smart Room configuration."
+        return 1
+    fi
+
+    # Validate compatibility with the temperature editor
+    if ! LC_ALL=C awk \
+        -v high="$TEMP_HIGH" \
+        -v low="$TEMP_LOW" \
+        -v interval="$TEMP_INTERVAL" '
+        BEGIN {
+            if (high > 40 || low < 10 ||
+                low >= high ||
+                high * 2 != int(high * 2) ||
+                low * 2 != int(low * 2) ||
+                interval < 1 || interval > 60)
+                exit 1
+        }
+    '; then
+        show_message "Configuration Error" \
+            "Temperature settings are outside the supported range or step."
+        return 1
+    fi
+
+    NEW_TEMP_HIGH=$(LC_ALL=C awk \
+        -v value="$TEMP_HIGH" \
+        'BEGIN { printf "%d", value * 10 }')
+
+    NEW_TEMP_LOW=$(LC_ALL=C awk \
+        -v value="$TEMP_LOW" \
+        'BEGIN { printf "%d", value * 10 }')
+
+    NEW_TEMP_INTERVAL="$TEMP_INTERVAL"
+    ORIGINAL_TEMP_HIGH="$NEW_TEMP_HIGH"
+    ORIGINAL_TEMP_LOW="$NEW_TEMP_LOW"
+
+    temperature_choice=1
+
+    while true; do
+
+        temperature_choice=$(run_dialog \
+            --stdout \
+            --title "Temperature Settings" \
+            --default-item "$temperature_choice" \
+            --ok-label "Select" \
+            --cancel-label "Back" \
+            --menu "Select a temperature parameter:" \
+            17 65 5 \
+            1 "High threshold     : $(format_temperature "$NEW_TEMP_HIGH") C" \
+            2 "Low threshold      : $(format_temperature "$NEW_TEMP_LOW") C" \
+            3 "Sampling interval  : $NEW_TEMP_INTERVAL sec" \
+            4 "Apply Changes" \
+            5 "Back")
+
+        temperature_result=$?
+
+        case "$temperature_result" in
+            0)
+                ;;
+            1|255)
+                if confirm_discard temperature; then
+                    return 0
+                fi
+
+                temperature_choice=1
+                continue
+                ;;
+            *)
+                return 1
+                ;;
+        esac
+
+        case "$temperature_choice" in
+
+            1)
+                min_high=$((NEW_TEMP_LOW + 5))
+
+                if select_temperature \
+                    "High Temperature Threshold" \
+                    "$min_high" 400 "$NEW_TEMP_HIGH"; then
+
+                    NEW_TEMP_HIGH="$SELECTED_TEMP"
+                fi
+                ;;
+
+            2)
+                max_low=$((NEW_TEMP_HIGH - 5))
+
+                if select_temperature \
+                    "Low Temperature Threshold" \
+                    100 "$max_low" "$NEW_TEMP_LOW"; then
+
+                    NEW_TEMP_LOW="$SELECTED_TEMP"
+                fi
+                ;;
+
+            3)
+                if select_range \
+                    "Sampling Interval" \
+                    "Select sampling interval in seconds (1-60):" \
+                    1 60 "$NEW_TEMP_INTERVAL"; then
+
+                    NEW_TEMP_INTERVAL="$RANGE_VALUE"
+                fi
+                ;;
+
+            4)
+                temperature_preview=$(printf \
+                    'High threshold    : %s -> %s C\nLow threshold     : %s -> %s C\nSampling interval : %s -> %s sec\n\nSave these changes?' \
+                    "$(format_temperature "$ORIGINAL_TEMP_HIGH")" \
+                    "$(format_temperature "$NEW_TEMP_HIGH")" \
+                    "$(format_temperature "$ORIGINAL_TEMP_LOW")" \
+                    "$(format_temperature "$NEW_TEMP_LOW")" \
+                    "$TEMP_INTERVAL" "$NEW_TEMP_INTERVAL")
+
+                if apply_settings temperature "$temperature_preview"; then
+                    return 0
+                fi
+                ;;
+
+            5)
+                if confirm_discard temperature; then
+                    return 0
+                fi
+                ;;
+        esac
+    done
+}
+
+# Select a temperature in steps of 0.5 degrees Celsius
+select_temperature() {
+    temp_title="$1"
+    temp_min="$2"
+    temp_max="$3"
+    temp_current="$4"
+
+    set --
+
+    temp_value="$temp_max"
+
+    while [ "$temp_value" -ge "$temp_min" ]; do
+
+        temp_whole=$((temp_value / 10))
+        temp_decimal=$((temp_value % 10))
+
+        set -- "$@" \
+            "$temp_value" \
+            "$temp_whole.$temp_decimal C"
+
+        temp_value=$((temp_value - 5))
+    done
+
+    min_display="$((temp_min / 10)).$((temp_min % 10))"
+    max_display="$((temp_max / 10)).$((temp_max % 10))"
+
+    SELECTED_TEMP=$(run_dialog \
+        --stdout \
+        --title "$temp_title" \
+        --default-item "$temp_current" \
+        --ok-label "Select" \
+        --cancel-label "Back" \
+        --no-tags \
+        --menu "Temperature: $min_display - $max_display C" \
+        16 55 7 \
+        "$@")
+
+    temp_result=$?
+
+    case "$temp_result" in
+        0)
+            return 0
+            ;;
+        1|255)
+            return 1
+            ;;
+        *)
+            show_message "Dialog Error" \
+                "Unable to display temperature settings."
+            return 1
+            ;;
+    esac
+}
+
+# Convert internal temperature units to Celsius
+format_temperature() {
+    printf '%d.%d' "$(($1 / 10))" "$(($1 % 10))"
+}
+
+# Retrieve system and process status from Monit
+service_status() {
+    summary=$("$MONIT_BIN" -B \
+        -c "$MONIT_CONFIG" summary 2>/dev/null) || return 1
+
+    printf '%s\n' "$summary" | awk '
+        NR == 1 && /^Monit / {
+            print
+        }
+
+        NF >= 3 && ($NF == "System" || $NF == "Process") {
+            s = $2
+
+            for (i = 3; i < NF; i++)
+                s = s " " $i
+
+            printf "%-20s %s\n", $1, s
+            count++
+        }
+
+        END {
+            if (!count)
+                exit 1
+        }
+    '
+}
+
+# Retrieve and validate temperature runtime state
+temperature_status() {
+    state=/run/smart-room/temperature.state
+
+    if [ ! -r "$state" ]; then
+        echo "Temperature state unavailable"
+        return
+    fi
+
+    pid=$(cat /run/temperatured.pid 2>/dev/null)
+
+    case "$pid" in
+        ''|*[!0-9]*)
+            echo "Invalid or missing PID"
+            return
+            ;;
+    esac
+
+    if [ "$(readlink "/proc/$pid/exe")" != /usr/bin/temperatured ]; then
+        echo "temperatured unavailable"
+        return
+    fi
+
+    LC_ALL=C awk -F= -v expected="$pid" '
+        NF != 2 || $2 == "" || ($1 in v) {
+            bad = 1
+            next
+        }
+
+        {
+            v[$1] = $2
+        }
+
+        END {
+            t        = v["temperature"]
+            ok       = v["sensor_ok"]
+            fan      = v["fan_on"]
+            r        = v["fan_reason"]
+            errors   = v["read_errors"]
+            e        = v["last_error"]
+            ms       = v["last_update_ms"]
+            interval = v["interval_sec"]
+            p        = v["pid"]
+
+            # Validate runtime state structure
+            if (bad || NR != 9 ||
+                p !~ /^[1-9][0-9]*$/ ||
+                ok !~ /^[01]$/ ||
+                fan !~ /^[01]$/ ||
+                errors !~ /^[0-9]+$/ ||
+                e !~ /^[0-9]+$/ ||
+                ms !~ /^[0-9]+$/ ||
+                interval !~ /^[1-9][0-9]*$/ ||
+                interval + 0 > 60)
+                exit 1
+
+            # Verify the process identity
+            if (p != expected) {
+                print "PID mismatch"
+                exit
+            }
+
+            # Validate sensor and fan state
+            if (ok == 1) {
+                if (t !~ /^-?[0-9]+[.][0-9][0-9]$/ ||
+                    e != 0 ||
+                    r !~ /^(high_temperature|low_temperature|hysteresis)$/ ||
+                    (r == "high_temperature" && fan != 1) ||
+                    (r == "low_temperature" && fan != 0))
+                    exit 1
+            } else {
+                if (t != "unavailable" ||
+                    fan != 1 ||
+                    r != "fail_safe" ||
+                    e == 0 ||
+                    errors == 0)
+                    exit 1
+            }
+
+            # Check runtime state freshness
+            if ((getline up < "/proc/uptime") != 1)
+                exit 1
+
+            age = up * 1000 - ms
+
+            if (age < -10 || age > 3000 * interval) {
+                print "Temperature data stale or clock mismatch"
+                exit
+            }
+
+            gsub(/_/, " ", r)
+
+            printf "%-20s %s\n", "Temperature",
+                (ok == 1 ? t " C" : "Unavailable")
+
+            printf "%-20s %s\n", "BME280",
+                (ok == 1 ? "OK" : "ERROR")
+
+            printf "%-20s %s\n", "Fan command",
+                (fan == 1 ? "ON" : "OFF")
+
+            printf "%-20s %s\n", "Reason", r
+
+            printf "%-20s %s\n", "Read errors", errors
+
+            if (ok == 0)
+                printf "%-20s %s\n", "Error code", e
+
+            printf "%-20s %.1f sec ago\n", "Updated",
+                (age < 0 ? 0 : age / 1000)
+        }
+    ' "$state" 2>/dev/null ||
+        echo "Invalid or unreadable temperature state"
+}
+# Display system services and temperature monitoring
+show_status() {
+    while true; do
+
+        services=$(service_status) ||
+            services="Monit unavailable"
+
+        thermal=$(temperature_status)
+
+        run_dialog \
+            --title "System Status" \
+            --no-collapse \
+            --cr-wrap \
+            --yes-label "Refresh" \
+            --no-label "Back" \
+            --yesno "$services
+
+Temperature Monitoring
+$thermal" \
+            21 64 || break
+
+    done
+}
+
+# Display the main menu
+main_menu() {
+    while true; do
+
+        choice=$(run_dialog \
+            --stdout \
+            --title "Main Menu" \
+            --cancel-label "Exit" \
+            --menu "Select an option:" \
+            17 60 6 \
+            1 "System Status" \
+            2 "Lighting Settings" \
+            3 "Temperature Settings" \
+            4 "Manual Control" \
+            5 "Automatic Mode" \
+            6 "Exit")
+
+        result=$?
+
+        case "$result" in
+            0)
+                ;;
+            1|255)
+                break
+                ;;
+            *)
+                echo "Dialog error: $result" >&2
+                return 1
+                ;;
+        esac
+
+        case "$choice" in
+            1)
+                show_status
+                ;;
+            2)
+                show_lighting_settings
+                ;;
+            3)
+                show_temperature_settings
+                ;;
+            4)
+                show_message "Manual Control" \
+                    "Manual control - Coming soon"
+                ;;
+            5)
+                show_message "Automatic Mode" \
+                    "Automatic mode - Coming soon"
+                ;;
+            6)
+                break
+                ;;
+        esac
+
+    done
+
+    return 0
+}
+
+# Application entry point
+main() {
+    check_requirements || return 1
+
+    main_menu
+    status=$?
+
+    clear
+
+    return "$status"
+}
+
+main "$@"
