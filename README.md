@@ -1,6 +1,6 @@
 # Smart Room – Embedded Linux
 
-**[v0.5.0](https://github.com/LavyCo/smart-room/tree/v0.5.0) · Interactive configuration and live temperature monitoring**
+**v0.6.0 · Integrated runtime monitoring**
 
 Smart Room runs three C processes on a Raspberry Pi 5 with Buildroot. A PIR sensor controls two dimmable LEDs. A BME280 temperature sensor controls a relay-driven fan. The lighting and temperature loops run independently.
 
@@ -116,9 +116,13 @@ SMART_ROOM_CONFIG=/etc/smart_room.conf "$ui/smart-room-ctl"
 
 If verification fails, the script checks for external edits before attempting to restore the previous file. A restored file alone cannot confirm service recovery. If `/etc/smart_room.conf.apply/` remains, inspect its backup, the active file, Monit status and logs before retrying. The directory also prevents overlapping UI saves.
 
-### Read current temperature
+### Monitor lighting and temperature
 
-**System Status → Refresh** reads Monit and `/run/smart-room/temperature.state` independently. Only `temperatured` reads the BME280. It publishes a snapshot on tmpfs with the temperature, sensor status, fan command and reason, error count, last error, sample time, interval and PID. The fan command describes the relay request. There is no fan speed feedback.
+**System Status → Refresh** reads Monit and two independent snapshots. The display updates on demand. A failure in one controller leaves the other column available.
+
+`lightingd` publishes `/run/smart-room/lighting.state` atomically. It records the light state, commanded brightness, last PIR value, report time, publication time and PID. The UI checks the executable, PID and field consistency. A snapshot older than three seconds is stale. If only the PIR report is older than three seconds, the UI shows **UNKNOWN** and keeps the current light command visible. Repeated inactive reports refresh the PIR timestamp without restarting the countdown.
+
+`/run/smart-room/temperature.state` supplies the second column. Only `temperatured` reads the BME280. It publishes a snapshot on tmpfs with the temperature, sensor status, fan command and reason, error count, last error, sample time, interval and PID. The fan command describes the relay request. There is no fan speed feedback.
 
 The UI checks process identity and flags samples older than three sampling intervals. The age calculation assumes continuous operation without suspend. The snapshot disappears on reboot and the daemon recreates it. A publication failure does not stop fan control.
 
@@ -379,6 +383,21 @@ The VM and Raspberry Pi 5 passed all seven IPC checks in [tests/test_ipc.c](test
 | Pi, packaged image | Monit started before login. All three processes ran from `/usr/bin` and reported OK. Two logged cycles showed 15 seconds to DIM and 5 more to OFF. |
 | Pi, packaged stop | `S99monit stop` stopped the supervisor and all daemons. PID files, GPIO claims, exported PWM channels and the IPC address disappeared. |
 
+### v0.6.0 validation · 28 December 2026
+
+The Raspberry Pi 5 ran an ARM64 build and a temporary Dialog bundle on the serial console. The bundle under `/tmp` must be redeployed after reboot. Both state files are recreated by their controllers.
+
+| Controlled test | Observed result |
+|---|---|
+| Lighting cycle | 15 s after inactivity, the lights dimmed to 20% for 5 s before switching off. Motion during dimming restored full brightness. |
+| Stop and start `motiond` | The PIR report was 23.1 s old while lighting data was 0.1 s old. The UI showed UNKNOWN until reports resumed. |
+| Stop and start `lightingd` | The temperature column stayed live. PWM channels 2 and 3 and the IPC socket were released and reclaimed. Communication resumed in the next logged second. |
+| Stop and start `temperatured` | The UI hid the old temperature. Motion still switched lighting from OFF to 100%. Fresh readings returned after startup. |
+
+The operator used Monit for each stop and start. Only the selected daemon changed PID. These cases test isolation and resynchronization. Automatic restart after a crash is a separate test.
+
+Host checks included ten lighting scenarios with real timerfd and simulated PWM and IPC, plus 26 status checks across two runs including missing PID files and recovery.
+
 ### v0.5.0 validation · 27 December 2026
 
 | Check | Observed result |
@@ -409,13 +428,13 @@ The VM and Raspberry Pi 5 passed all seven IPC checks in [tests/test_ipc.c](test
 | v0.3.0 | Abstract socket, periodic PIR synchronization, duplicate filtering and IPC recovery logging |
 | [v0.4.0](https://github.com/LavyCo/smart-room/tree/v0.4.0) | Monit supervision, restart limits, BusyBox startup and orderly shutdown |
 | [v0.5.0](https://github.com/LavyCo/smart-room/tree/v0.5.0) | Dialog settings, selective Monit restarts and temperature snapshots |
+| v0.6.0 | Combined lighting and temperature status, PIR freshness and service isolation |
 
 ## Planned work
 
 - Verify repeat start, restart, shutdown through rcK and a full lighting cycle before login with the computer and network disconnected.
 - Repeat fault injection with the packaged binaries.
 - Evaluate a heartbeat for detecting a stalled event loop while the process still exists.
-- Display PIR activity, lighting state and brightness in System Status.
 - Implement manual controls and automatic mode selection through the hardware-owning daemons.
 - Package the UI, Dialog, terminal data and keyboard configuration in Buildroot. Verify recovery on the packaged image.
 - Complete hardware disconnection and recovery tests.
