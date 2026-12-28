@@ -1076,6 +1076,118 @@ service_status() {
     '
 }
 
+# Display lighting and PIR runtime information
+lighting_status() {
+    state=/run/smart-room/lighting.state
+
+    if [ ! -r "$state" ]; then
+        echo "Lighting state unavailable"
+        return
+    fi
+
+    pid=$(cat /run/lightingd.pid 2>/dev/null) || pid=""
+
+    case "$pid" in
+        ''|*[!0-9]*)
+            echo "Invalid or missing PID"
+            return
+            ;;
+    esac
+
+    if [ "$(readlink "/proc/$pid/exe")" != /usr/bin/lightingd ]; then
+        echo "lightingd unavailable"
+        return
+    fi
+
+    LC_ALL=C awk -F= -v expected="$pid" '
+        NF != 2 || $2 == "" || ($1 in v) {
+            bad = 1
+            next
+        }
+
+        {
+            v[$1] = $2
+        }
+
+        END {
+            light = v["light"]
+            level = v["brightness"]
+            pir   = v["pir"]
+            rx    = v["pir_rx_ms"]
+            ms    = v["last_update_ms"]
+            p     = v["pid"]
+
+            # Validate runtime state structure
+            if (bad || NR != 6 ||
+                p !~ /^[1-9][0-9]*$/ ||
+                light !~ /^(ON|DIM|OFF)$/ ||
+                level !~ /^[0-9]+$/ ||
+                level + 0 > 100 ||
+                pir !~ /^(ACTIVE|INACTIVE|UNKNOWN)$/ ||
+                rx !~ /^[0-9]+$/ ||
+                ms !~ /^[0-9]+$/)
+                exit 1
+
+            # Verify the process identity
+            if (p != expected) {
+                print "PID mismatch"
+                exit
+            }
+
+            # Validate commanded brightness
+            if ((light == "OFF" && level != 0) ||
+                (light == "ON" && level != 100) ||
+                (light == "DIM" &&
+                 (level < 10 || level > 90 ||
+                  level % 10 != 0)))
+                exit 1
+
+            # Validate PIR timestamps
+            if (rx + 0 > ms + 0 ||
+                (pir == "UNKNOWN" && rx != 0) ||
+                (pir != "UNKNOWN" && rx == 0))
+                exit 1
+
+            # Read system uptime
+            if ((getline up < "/proc/uptime") != 1)
+                exit 1
+
+            now = up * 1000
+
+            age = now - ms
+            pir_age = now - rx
+
+            # Check lighting state freshness
+            if (age < -10 || age > 3000) {
+                print "Lighting data stale or clock mismatch"
+                exit
+            }
+
+            # Detect missing or outdated PIR reports
+            if (rx == 0 || pir_age > 3000)
+                pir = "UNKNOWN"
+
+            # Display lighting status
+            printf "%-20s %s\n", "Light state", light
+
+            printf "%-20s %d%%\n", "Brightness", level
+
+            printf "%-20s %s\n", "PIR sensor", pir
+
+            if (rx == 0)
+                printf "%-20s %s\n", "PIR last report",
+                    "Unavailable"
+            else
+                printf "%-20s %.1f sec ago\n", "PIR last report",
+                    (pir_age < 0 ? 0 : pir_age / 1000)
+
+            printf "%-20s %.1f sec ago\n", "Updated",
+                (age < 0 ? 0 : age / 1000)
+        }
+    ' "$state" 2>/dev/null ||
+        echo "Invalid or unreadable lighting state"
+}
+
 # Retrieve and validate temperature runtime state
 temperature_status() {
     state=/run/smart-room/temperature.state
@@ -1085,7 +1197,7 @@ temperature_status() {
         return
     fi
 
-    pid=$(cat /run/temperatured.pid 2>/dev/null)
+    pid=$(cat /run/temperatured.pid 2>/dev/null) || pid=""
 
     case "$pid" in
         ''|*[!0-9]*)
@@ -1190,15 +1302,82 @@ temperature_status() {
     ' "$state" 2>/dev/null ||
         echo "Invalid or unreadable temperature state"
 }
-# Display system services and temperature monitoring
+
+# Format lighting and temperature in two columns
+format_monitoring() {
+    LIGHT_DATA="$1" TEMP_DATA="$2" LC_ALL=C awk '
+        BEGIN {
+            left_count = split(ENVIRON["LIGHT_DATA"],
+                               left, "\n")
+
+            right_count = split(ENVIRON["TEMP_DATA"],
+                                right, "\n")
+
+            rows = left_count > right_count ?
+                   left_count : right_count
+
+            printf "%-34s  %s\n",
+                "Lighting Monitoring",
+                "Temperature Monitoring"
+
+            printf "%-34s  %s\n",
+                "----------------------------------",
+                "----------------------------------"
+
+            for (i = 1; i <= rows; i++) {
+                l = left[i]
+                r = right[i]
+
+                # Compact the original label alignment
+                if (match(l, /  +/)) {
+                    label = substr(l, 1, RSTART - 1)
+                    value = substr(l, RSTART + RLENGTH)
+
+                    l = sprintf("%-17s %s", label, value)
+                }
+
+                if (match(r, /  +/)) {
+                    label = substr(r, 1, RSTART - 1)
+                    value = substr(r, RSTART + RLENGTH)
+
+                    r = sprintf("%-17s %s", label, value)
+                }
+
+                # Keep long error messages readable
+                if (length(l) > 34)
+                    l = substr(l, 1, 31) "..."
+
+                if (length(r) > 34)
+                    r = substr(r, 1, 31) "..."
+
+                printf "%-34s  %s\n", l, r
+            }
+        }
+    '
+}
+
+# Display system services and runtime monitoring
 show_status() {
     while true; do
 
+        # Retrieve Monit service status
         services=$(service_status) ||
             services="Monit unavailable"
 
-        thermal=$(temperature_status)
+        # Retrieve lighting runtime state
+        lighting=$(lighting_status) ||
+            lighting="Lighting unavailable"
 
+        # Retrieve temperature runtime state
+        thermal=$(temperature_status) ||
+            thermal="Temperature unavailable"
+
+        # Format monitoring information
+        monitoring=$(format_monitoring \
+            "$lighting" "$thermal") ||
+            monitoring="Monitoring information unavailable"
+
+        # Display combined system status
         run_dialog \
             --title "System Status" \
             --no-collapse \
@@ -1207,11 +1386,12 @@ show_status() {
             --no-label "Back" \
             --yesno "$services
 
-Temperature Monitoring
-$thermal" \
-            21 64 || break
+$monitoring" \
+            22 76 || break
 
     done
+
+    return 0
 }
 
 # Display the main menu

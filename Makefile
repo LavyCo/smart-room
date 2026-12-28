@@ -64,8 +64,9 @@ $(BIN_DIR)/motiond: $(SRC_DIR)/motiond.c $(COMMON_SRC) $(COMMON_HDR) $(GPIO_SRC)
 $(BIN_DIR)/lightingd: $(SRC_DIR)/lightingd.c \
 	$(COMMON_SRC) $(COMMON_HDR) \
 	$(PWM_SRC) $(PWM_HDR) \
-	$(IPC_SRC) $(IPC_HDR) | $(BIN_DIR)
-	$(CC) $(CFLAGS) $< $(COMMON_SRC) $(PWM_SRC) $(IPC_SRC) -o $@ -lperiphery
+	$(IPC_SRC) $(IPC_HDR) \
+	$(STATE_SRC) $(STATE_HDR) | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(COMMON_SRC) $(PWM_SRC) $(IPC_SRC) $(STATE_SRC) -o $@ -lperiphery
 
 $(BIN_DIR)/temperatured: $(SRC_DIR)/temperatured.c \
 	$(COMMON_SRC) $(COMMON_HDR) \

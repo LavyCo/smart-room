@@ -4,12 +4,15 @@
 #include <sys/epoll.h>
 #include <sys/timerfd.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include "signals.h"
 #include "logger.h"
 #include "config.h"
 #include "pwm_hal.h"
 #include "ipc.h"
+#include "runtime_state.h"
+#include "timing.h"
 
 
 #define MAX_EVENTS 2
@@ -41,6 +44,9 @@ typedef struct
 
     LightState current_state;
     PirState last_pir_state;
+
+    int64_t pir_rx_ms;
+    int publish_failed;
 
     int ipc_fd;
     int timer_fd;
@@ -330,6 +336,15 @@ static int handle_ipc_event(LightingContext *ctx)
         return -1;
     }
 
+    /* Refresh timestamp for every valid PIR report */
+    if (event == IPC_MOTION_DETECTED ||
+        event == IPC_MOTION_INACTIVE)
+    {
+        int64_t now = timing_now_ms();
+
+        ctx->pir_rx_ms = now > 0 ? now : 0;
+    }
+
     switch (event)
     {
         case IPC_MOTION_DETECTED:
@@ -453,12 +468,73 @@ static int handle_timer_event(LightingContext *ctx)
 
     return 0;
 }
+/* Publish lighting and PIR runtime information */
+static void publish_lighting(LightingContext *ctx)
+{
+    int64_t now = timing_now_ms();
+
+    char data[224];
+
+    /* Convert lighting state to readable text */
+    const char *light =
+        ctx->current_state == LIGHT_ON ? "ON" :
+        ctx->current_state == LIGHT_DIM ? "DIM" :
+        "OFF";
+
+    /* Determine the commanded brightness */
+    unsigned int level =
+        ctx->current_state == LIGHT_ON ? BRIGHTNESS_FULL :
+        ctx->current_state == LIGHT_DIM ?
+        ctx->config.dim_brightness_percent :
+        BRIGHTNESS_OFF;
+
+    /* Convert PIR state to readable text */
+    const char *pir =
+        ctx->last_pir_state == PIR_ACTIVE ? "ACTIVE" :
+        ctx->last_pir_state == PIR_INACTIVE ? "INACTIVE" :
+        "UNKNOWN";
+
+    /* Build the runtime state snapshot */
+    int n = snprintf(data, sizeof(data),
+                     "light=%s\n"
+                     "brightness=%u\n"
+                     "pir=%s\n"
+                     "pir_rx_ms=%lld\n"
+                     "last_update_ms=%lld\n"
+                     "pid=%ld\n",
+                     light,
+                     level,
+                     pir,
+                     (long long)ctx->pir_rx_ms,
+                     (long long)now,
+                     (long)getpid());
+
+    /* Publish the snapshot atomically */
+    int failed =
+        now < 0 ||
+        n < 0 ||
+        (size_t)n >= sizeof(data) ||
+        runtime_state_write(
+            "/run/smart-room/lighting.state",
+            data) != 0;
+
+    /* Report failures only when the status changes */
+    if (failed && !ctx->publish_failed)
+        logger_warning("Could not publish lighting state");
+
+    if (!failed && ctx->publish_failed)
+        logger_info("Lighting state publication recovered");
+
+    ctx->publish_failed = failed;
+}
 static int run_event_loop(LightingContext *ctx)
 {
     struct epoll_event events[MAX_EVENTS];
     int ready;
 
     logger_info("Lighting event loop started");
+
+    publish_lighting(ctx);
 
     while (!signals_stop_requested())
     {
@@ -502,6 +578,9 @@ static int run_event_loop(LightingContext *ctx)
                     return EXIT_FAILURE;
             }
         }
+
+        /* Publish the latest lighting status */
+        publish_lighting(ctx);
     }
 
     return EXIT_SUCCESS;
