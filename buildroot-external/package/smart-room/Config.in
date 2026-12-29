@@ -7,16 +7,23 @@ config BR2_PACKAGE_SMART_ROOM
     depends on BR2_PACKAGE_C_PERIPHERY
     depends on BR2_PACKAGE_I2C_TOOLS
     select BR2_PACKAGE_MONIT
+    select BR2_PACKAGE_DIALOG
+    select BR2_PACKAGE_NCURSES
     help
       Smart Room automation system for Raspberry Pi 5.
 
       Includes:
         - motiond: PIR motion detection
         - lightingd: Hardware PWM lighting control
-        - temperatured: Temperature monitoring and fan control
+        - temperatured: Temperature and fan control
+        - smart-room-control: Local control client
+        - smart-room-ctl: Interactive Dialog interface
 
-      Uses Unix domain sockets for inter-process
-      communication and epoll-based event handling.
+      Supports automatic and manual device control,
+      runtime monitoring and configurable settings.
+
+      Uses Unix domain sockets, epoll and timerfd
+      for event-driven communication and control.
 
       Monit provides automatic process supervision,
       crash recovery and restart rate limiting.
