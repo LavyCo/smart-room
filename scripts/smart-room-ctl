@@ -11,6 +11,7 @@ export DIALOGRC
 
 MONIT_BIN="${MONIT_BIN:-monit}"
 MONIT_CONFIG="${MONIT_CONFIG:-/etc/monitrc}"
+CONTROL_BIN="${CONTROL_BIN:-/usr/bin/smart-room-control}"
 
 # Display a dialog window
 run_dialog() {
@@ -1116,9 +1117,11 @@ lighting_status() {
             rx    = v["pir_rx_ms"]
             ms    = v["last_update_ms"]
             p     = v["pid"]
+            mode  = v["mode"]
 
             # Validate runtime state structure
-            if (bad || NR != 6 ||
+            if (bad || NR != 7 ||
+                mode !~ /^(AUTO|MANUAL)$/ ||
                 p !~ /^[1-9][0-9]*$/ ||
                 light !~ /^(ON|DIM|OFF)$/ ||
                 level !~ /^[0-9]+$/ ||
@@ -1168,6 +1171,8 @@ lighting_status() {
                 pir = "UNKNOWN"
 
             # Display lighting status
+            printf "%-20s %s\n", "Mode", mode
+
             printf "%-20s %s\n", "Light state", light
 
             printf "%-20s %d%%\n", "Brightness", level
@@ -1231,9 +1236,11 @@ temperature_status() {
             ms       = v["last_update_ms"]
             interval = v["interval_sec"]
             p        = v["pid"]
+            mode     = v["mode"]
 
             # Validate runtime state structure
-            if (bad || NR != 9 ||
+            if (bad || NR != 10 ||
+                mode !~ /^(AUTO|MANUAL)$/ ||
                 p !~ /^[1-9][0-9]*$/ ||
                 ok !~ /^[01]$/ ||
                 fan !~ /^[01]$/ ||
@@ -1254,7 +1261,9 @@ temperature_status() {
             if (ok == 1) {
                 if (t !~ /^-?[0-9]+[.][0-9][0-9]$/ ||
                     e != 0 ||
-                    r !~ /^(high_temperature|low_temperature|hysteresis)$/ ||
+                    r !~ /^(high_temperature|low_temperature|hysteresis|manual)$/ ||
+                    (mode == "MANUAL" && r != "manual") ||
+                    (mode == "AUTO" && r == "manual") ||
                     (r == "high_temperature" && fan != 1) ||
                     (r == "low_temperature" && fan != 0))
                     exit 1
@@ -1279,6 +1288,8 @@ temperature_status() {
             }
 
             gsub(/_/, " ", r)
+
+            printf "%-20s %s\n", "Mode", mode
 
             printf "%-20s %s\n", "Temperature",
                 (ok == 1 ? t " C" : "Unavailable")
@@ -1394,6 +1405,183 @@ $monitoring" \
     return 0
 }
 
+# Send a control command to a running service
+send_control() {
+    if [ ! -x "$CONTROL_BIN" ]; then
+        show_message "Control Error" \
+            "Control application unavailable."
+        return 1
+    fi
+
+    control_output=$("$CONTROL_BIN" "$1" "$2" 2>&1)
+    control_status=$?
+
+    case "$control_status" in
+        0)
+            control_mode=$(printf '%s\n' "$control_output" |
+                sed -n 's/^mode=//p')
+
+            control_value=$(printf '%s\n' "$control_output" |
+                sed -n 's/^value=//p')
+
+            case "$1" in
+                lighting)
+                    control_device="Lighting"
+                    control_display="${control_value}%"
+                    ;;
+                fan)
+                    control_device="Fan"
+
+                    if [ "$control_value" = "1" ]; then
+                        control_display="ON"
+                    else
+                        control_display="OFF"
+                    fi
+                    ;;
+            esac
+
+            show_message "Control Applied" \
+                "$control_device\n\nMode: $control_mode\nValue: $control_display"
+
+            return 0
+            ;;
+
+        1)
+            control_error="Invalid control command."
+            ;;
+
+        2)
+            control_error="Communication with the service failed."
+            ;;
+
+        3)
+            control_error="The service rejected the command."
+            ;;
+
+        4)
+            control_error="Safety override active.\nFan OFF is blocked while the sensor is unavailable."
+            ;;
+
+        5)
+            control_error="Service response timeout."
+            ;;
+
+        *)
+            control_error="Unexpected control error."
+            ;;
+    esac
+
+    show_message "Control Error" "$control_error"
+
+    return 1
+}
+
+# Select manual lighting brightness
+manual_lighting() {
+    manual_level=$(run_dialog \
+        --stdout \
+        --title "Manual Lighting" \
+        --default-item 50 \
+        --ok-label "Apply" \
+        --cancel-label "Back" \
+        --no-tags \
+        --menu "Select lighting brightness:" \
+        19 55 11 \
+        100 "100% - Full brightness" \
+        90  "90%" \
+        80  "80%" \
+        70  "70%" \
+        60  "60%" \
+        50  "50%" \
+        40  "40%" \
+        30  "30%" \
+        20  "20%" \
+        10  "10%" \
+        0   "0% - OFF") || return 0
+
+    send_control lighting "$manual_level" || return 0
+}
+# Select manual fan operation
+manual_fan() {
+    manual_fan_choice=$(run_dialog \
+        --stdout \
+        --title "Manual Fan" \
+        --ok-label "Apply" \
+        --cancel-label "Back" \
+        --no-tags \
+        --menu "Select fan operation:" \
+        13 55 2 \
+        on  "Turn Fan ON" \
+        off "Turn Fan OFF") || return 0
+
+    send_control fan "$manual_fan_choice" || return 0
+}
+# Display manual control options
+show_manual_control() {
+    manual_choice=1
+
+    while true; do
+
+        manual_choice=$(run_dialog \
+            --stdout \
+            --title "Manual Control" \
+            --default-item "$manual_choice" \
+            --ok-label "Select" \
+            --cancel-label "Back" \
+            --menu "Select a device to control:" \
+            15 60 3 \
+            1 "Lighting Brightness" \
+            2 "Fan Control" \
+            3 "Back") || return 0
+
+        case "$manual_choice" in
+            1)
+                manual_lighting
+                ;;
+            2)
+                manual_fan
+                ;;
+            3)
+                return 0
+                ;;
+        esac
+
+    done
+}
+
+# Restore automatic device operation
+show_automatic_mode() {
+    auto_choice=1
+
+    while true; do
+
+        auto_choice=$(run_dialog \
+            --stdout \
+            --title "Automatic Mode" \
+            --default-item "$auto_choice" \
+            --ok-label "Apply" \
+            --cancel-label "Back" \
+            --menu "Restore automatic operation:" \
+            15 60 3 \
+            1 "Lighting - Automatic" \
+            2 "Fan - Automatic" \
+            3 "Back") || return 0
+
+        case "$auto_choice" in
+            1)
+                send_control lighting auto || continue
+                ;;
+            2)
+                send_control fan auto || continue
+                ;;
+            3)
+                return 0
+                ;;
+        esac
+
+    done
+}
+
 # Display the main menu
 main_menu() {
     while true; do
@@ -1436,12 +1624,10 @@ main_menu() {
                 show_temperature_settings
                 ;;
             4)
-                show_message "Manual Control" \
-                    "Manual control - Coming soon"
+                show_manual_control
                 ;;
             5)
-                show_message "Automatic Mode" \
-                    "Automatic mode - Coming soon"
+                show_automatic_mode
                 ;;
             6)
                 break

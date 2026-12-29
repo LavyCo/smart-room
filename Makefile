@@ -30,13 +30,18 @@ IPC_HDR = include/ipc.h
 STATE_SRC = common/runtime_state.c
 STATE_HDR = include/runtime_state.h
 
+CONTROL_SRC = common/control.c
+CONTROL_HDR = include/control.h
+
 TARGETS = $(BIN_DIR)/motiond \
           $(BIN_DIR)/lightingd \
-          $(BIN_DIR)/temperatured
+          $(BIN_DIR)/temperatured \
+          $(BIN_DIR)/smart-room-control
 
 NATIVE_TESTS = $(BIN_DIR)/test_timing \
                $(BIN_DIR)/test_ipc \
-               $(BIN_DIR)/test_runtime_state
+               $(BIN_DIR)/test_runtime_state \
+               $(BIN_DIR)/test_control
 
 HARDWARE_TESTS = $(BIN_DIR)/test_gpio \
                  $(BIN_DIR)/test_pwm \
@@ -65,15 +70,22 @@ $(BIN_DIR)/lightingd: $(SRC_DIR)/lightingd.c \
 	$(COMMON_SRC) $(COMMON_HDR) \
 	$(PWM_SRC) $(PWM_HDR) \
 	$(IPC_SRC) $(IPC_HDR) \
-	$(STATE_SRC) $(STATE_HDR) | $(BIN_DIR)
-	$(CC) $(CFLAGS) $< $(COMMON_SRC) $(PWM_SRC) $(IPC_SRC) $(STATE_SRC) -o $@ -lperiphery
+	$(STATE_SRC) $(STATE_HDR) \
+	$(CONTROL_SRC) $(CONTROL_HDR) | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(COMMON_SRC) $(PWM_SRC) $(IPC_SRC) $(STATE_SRC) $(CONTROL_SRC) -o $@ -lperiphery
 
 $(BIN_DIR)/temperatured: $(SRC_DIR)/temperatured.c \
 	$(COMMON_SRC) $(COMMON_HDR) \
 	$(GPIO_SRC) $(GPIO_HDR) \
 	$(I2C_SRC) $(I2C_HDR) \
-	$(STATE_SRC) $(STATE_HDR) | $(BIN_DIR)
-	$(CC) $(CFLAGS) $< $(COMMON_SRC) $(GPIO_SRC) $(I2C_SRC) $(STATE_SRC) -o $@ -lgpiod -li2c
+	$(STATE_SRC) $(STATE_HDR) \
+	$(CONTROL_SRC) $(CONTROL_HDR) | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(COMMON_SRC) $(GPIO_SRC) $(I2C_SRC) $(STATE_SRC) $(CONTROL_SRC) -o $@ -lgpiod -li2c
+
+$(BIN_DIR)/smart-room-control: $(SRC_DIR)/smart-room-control.c \
+	$(CONTROL_SRC) $(CONTROL_HDR) \
+	common/timing.c include/timing.h | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(CONTROL_SRC) common/timing.c -o $@
 
 $(BIN_DIR)/test_timing: $(TEST_DIR)/test_timing.c common/timing.c include/timing.h | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< common/timing.c -o $@
@@ -81,6 +93,10 @@ $(BIN_DIR)/test_timing: $(TEST_DIR)/test_timing.c common/timing.c include/timing
 $(BIN_DIR)/test_runtime_state: $(TEST_DIR)/test_runtime_state.c \
 	$(STATE_SRC) $(STATE_HDR) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< $(STATE_SRC) -o $@
+
+$(BIN_DIR)/test_control: $(TEST_DIR)/test_control.c \
+	$(CONTROL_SRC) $(CONTROL_HDR) | $(BIN_DIR)
+	$(CC) $(CFLAGS) $< $(CONTROL_SRC) -o $@
 
 $(BIN_DIR)/test_ipc: CFLAGS += -DIPC_SOCKET_NAME='"smart_room_motion_test"'
 $(BIN_DIR)/test_ipc: $(TEST_DIR)/test_ipc.c $(IPC_SRC) $(IPC_HDR) | $(BIN_DIR)

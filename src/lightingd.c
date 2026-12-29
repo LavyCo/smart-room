@@ -13,10 +13,12 @@
 #include "ipc.h"
 #include "runtime_state.h"
 #include "timing.h"
+#include "control.h"
 
 
-#define MAX_EVENTS 2
+#define MAX_EVENTS 3
 #define TIMEOUT_MS 1000
+#define PIR_FRESHNESS_MS 3000
 
 #define BRIGHTNESS_OFF 0
 #define BRIGHTNESS_FULL 100
@@ -45,6 +47,16 @@ typedef struct
     LightState current_state;
     PirState last_pir_state;
 
+    /* Lighting operating mode */
+    ControlMode mode;
+
+    /* Last successfully commanded brightness */
+    unsigned int brightness;
+
+    /* Manual control server */
+    ControlServer control;
+
+    /* Runtime monitoring */
     int64_t pir_rx_ms;
     int publish_failed;
 
@@ -55,43 +67,54 @@ typedef struct
 } LightingContext;
 
 
-static int set_light_state(PwmHandle *led1,
-                           PwmHandle *led2,
-                           LightState state,
-                           const SmartRoomConfig *config)
+/* Apply brightness to both LEDs */
+static int apply_brightness(LightingContext *ctx,
+                            unsigned int brightness)
 {
-    unsigned int brightness;
+    LightState state;
 
-    switch (state)
+    /* Validate brightness range */
+    if (brightness > BRIGHTNESS_FULL)
     {
-        case LIGHT_OFF:
-            brightness = BRIGHTNESS_OFF;
-            break;
-
-        case LIGHT_ON:
-            brightness = BRIGHTNESS_FULL;
-            break;
-
-        case LIGHT_DIM:
-            brightness = config->dim_brightness_percent;
-            break;
-
-        default:
-            logger_error("Invalid lighting state");
-            return -1;
+        logger_error("Invalid lighting brightness");
+        return -1;
     }
 
-    if (pwm_hal_set_brightness(led1, brightness) != 0)
+    /* Determine the corresponding lighting state */
+    if (brightness == BRIGHTNESS_OFF)
+        state = LIGHT_OFF;
+    else if (brightness == BRIGHTNESS_FULL)
+        state = LIGHT_ON;
+    else
+        state = LIGHT_DIM;
+
+    /* Apply brightness to LED1 */
+    if (pwm_hal_set_brightness(&ctx->led1,
+                               brightness) != 0)
     {
         logger_error("Failed to set LED1 brightness");
         return -1;
     }
 
-    if (pwm_hal_set_brightness(led2, brightness) != 0)
+    /* Apply brightness to LED2 */
+    if (pwm_hal_set_brightness(&ctx->led2,
+                               brightness) != 0)
     {
         logger_error("Failed to set LED2 brightness");
+
+        /* Attempt to restore the previous LED1 brightness */
+        if (pwm_hal_set_brightness(&ctx->led1,
+                                   ctx->brightness) != 0)
+        {
+            logger_error("Failed to restore LED1 brightness");
+        }
+
         return -1;
     }
+
+    /* Update software state after both operations succeed */
+    ctx->brightness = brightness;
+    ctx->current_state = state;
 
     switch (state)
     {
@@ -109,6 +132,31 @@ static int set_light_state(PwmHandle *led1,
     }
 
     return 0;
+}
+
+/* Apply an automatic lighting state */
+static int set_light_state(LightingContext *ctx,
+                           LightState state)
+{
+    switch (state)
+    {
+        case LIGHT_OFF:
+            return apply_brightness(ctx,
+                                    BRIGHTNESS_OFF);
+
+        case LIGHT_ON:
+            return apply_brightness(ctx,
+                                    BRIGHTNESS_FULL);
+
+        case LIGHT_DIM:
+            return apply_brightness(
+                ctx,
+                ctx->config.dim_brightness_percent);
+
+        default:
+            logger_error("Invalid lighting state");
+            return -1;
+    }
 }
 static int start_timer(int timer_fd, int seconds)
 {
@@ -180,13 +228,8 @@ static int init_pwm(LightingContext *ctx)
         return -1;
     }
 
-    if (set_light_state(&ctx->led1,
-                        &ctx->led2,
-                        ctx->current_state,
-                        &ctx->config) != 0)
-    {
+    if (set_light_state(ctx, ctx->current_state) != 0)
         return -1;
-    }
 
     logger_info("Hardware PWM initialized");
 
@@ -229,6 +272,20 @@ static int init_timer(LightingContext *ctx)
 
     return 0;
 }
+/* Initialize the manual control socket */
+static int init_control(LightingContext *ctx)
+{
+    if (control_server_init(&ctx->control,
+                            LIGHTING_CONTROL_PATH) != 0)
+    {
+        logger_error("Failed to initialize lighting control socket");
+        return -1;
+    }
+
+    logger_info("Lighting control socket initialized");
+
+    return 0;
+}
 static int init_epoll(LightingContext *ctx)
 {
     struct epoll_event event = {0};
@@ -263,6 +320,18 @@ static int init_epoll(LightingContext *ctx)
         logger_error("Failed to register timer");
         return -1;
     }
+    /* Register the lighting control socket */
+    event.events = EPOLLIN;
+    event.data.fd = ctx->control.socket_fd;
+
+    if (epoll_ctl(ctx->epoll_fd,
+                  EPOLL_CTL_ADD,
+                  ctx->control.socket_fd,
+                  &event) < 0)
+    {
+        logger_error("Failed to register lighting control socket");
+        return -1;
+    }
 
     logger_info("epoll initialized successfully");
 
@@ -271,6 +340,8 @@ static int init_epoll(LightingContext *ctx)
 static int cleanup_resources(LightingContext *ctx)
 {
     int result = 0;
+    /* Release the control socket and its lock */
+    control_server_close(&ctx->control);
 
     /* Release hardware PWM */
     if (ctx->led1.handle != NULL)
@@ -314,6 +385,167 @@ static int cleanup_resources(LightingContext *ctx)
 
     return result;
 }
+/* Apply manual lighting control */
+static ControlResult set_manual_brightness(
+    LightingContext *ctx,
+    unsigned int brightness)
+{
+    /* Stop any pending automatic transition */
+    if (stop_timer(ctx->timer_fd) != 0)
+    {
+        logger_error("Failed to stop automatic lighting timer");
+        return CONTROL_HARDWARE_ERROR;
+    }
+
+    /* Apply the requested brightness */
+    if (apply_brightness(ctx, brightness) != 0)
+    {
+        logger_error("Failed to apply manual brightness");
+        return CONTROL_HARDWARE_ERROR;
+    }
+
+    /* Enter manual mode after successful application */
+    if (ctx->mode != CONTROL_MODE_MANUAL)
+    {
+        logger_info("Lighting switched to MANUAL mode");
+    }
+
+    ctx->mode = CONTROL_MODE_MANUAL;
+
+    return CONTROL_OK;
+}
+/* Restore automatic lighting control */
+static ControlResult set_automatic_mode(
+    LightingContext *ctx)
+{
+    int64_t now;
+    int pir_fresh;
+    LightState target;
+
+    /* Preserve an existing automatic countdown */
+    if (ctx->mode == CONTROL_MODE_AUTO)
+        return CONTROL_OK;
+
+    now = timing_now_ms();
+
+    if (now < 0)
+    {
+        logger_error("Failed to read monotonic time");
+        return CONTROL_HARDWARE_ERROR;
+    }
+
+    /* Check the age of the latest PIR report */
+    pir_fresh =
+        ctx->pir_rx_ms > 0 &&
+        now >= ctx->pir_rx_ms &&
+        now - ctx->pir_rx_ms <= PIR_FRESHNESS_MS;
+
+    /* Discard outdated PIR information */
+    if (!pir_fresh)
+    {
+        ctx->last_pir_state = PIR_UNKNOWN;
+        ctx->pir_rx_ms = 0;
+    }
+
+    /* Restore lighting according to the current PIR state */
+    target = ctx->last_pir_state == PIR_ACTIVE
+             ? LIGHT_ON
+             : LIGHT_OFF;
+
+    if (stop_timer(ctx->timer_fd) != 0)
+        return CONTROL_HARDWARE_ERROR;
+
+    if (set_light_state(ctx, target) != 0)
+        return CONTROL_HARDWARE_ERROR;
+
+    ctx->mode = CONTROL_MODE_AUTO;
+
+    logger_info("Lighting switched to AUTO mode");
+
+    return CONTROL_OK;
+}
+/* Receive and execute a lighting control request */
+static int handle_control_event(LightingContext *ctx)
+{
+    ControlRequest request;
+    ControlResponse response;
+    ControlPeer peer;
+    ControlResult result;
+
+    int received;
+
+    /* Receive a request from the control socket */
+    received = control_server_receive(&ctx->control,
+                                      &request,
+                                      &peer);
+
+    if (received == 0)
+        return 0;
+
+    if (received < 0)
+    {
+        if (errno == EBADMSG)
+        {
+            logger_warning("Malformed lighting control request");
+            return 0;
+        }
+
+        logger_error("Failed to receive lighting control request");
+        return -1;
+    }
+
+    /* Validate the protocol and command value */
+    result = control_validate_request(&request);
+
+    if (result == CONTROL_OK)
+    {
+        switch (request.command)
+        {
+            case CONTROL_SET_AUTO:
+
+                result = set_automatic_mode(ctx);
+
+                break;
+
+            case CONTROL_SET_BRIGHTNESS:
+
+                result = set_manual_brightness(
+                    ctx,
+                    request.value);
+
+                break;
+
+            default:
+
+                result = CONTROL_INVALID_COMMAND;
+
+                break;
+        }
+    }
+
+    /* Report the current commanded state */
+    response.version = CONTROL_VERSION;
+    response.result = result;
+    response.mode = ctx->mode;
+    response.value = (uint8_t)ctx->brightness;
+
+    /* A disconnected client must not stop lighting */
+    if (control_server_reply(&ctx->control,
+                             &peer,
+                             &response) != 0)
+    {
+        logger_warning("Failed to send lighting control response");
+    }
+
+    /* Allow Monit to recover from an uncertain hardware state */
+    if (result == CONTROL_HARDWARE_ERROR)
+    {
+        logger_error("Lighting control hardware failure");
+        return -1;
+    }
+
+    return 0;
+}
 static int handle_ipc_event(LightingContext *ctx)
 {
     IpcEvent event;
@@ -343,6 +575,17 @@ static int handle_ipc_event(LightingContext *ctx)
         int64_t now = timing_now_ms();
 
         ctx->pir_rx_ms = now > 0 ? now : 0;
+
+        /* Keep monitoring PIR without changing manual lighting */
+        if (ctx->mode == CONTROL_MODE_MANUAL)
+        {
+            ctx->last_pir_state =
+                event == IPC_MOTION_DETECTED
+                ? PIR_ACTIVE
+                : PIR_INACTIVE;
+
+            return 0;
+        }
     }
 
     switch (event)
@@ -360,15 +603,8 @@ static int handle_ipc_event(LightingContext *ctx)
 
             if (ctx->current_state != LIGHT_ON)
             {
-                if (set_light_state(&ctx->led1,
-                                    &ctx->led2,
-                                    LIGHT_ON,
-                                    &ctx->config) != 0)
-                {
+                if (set_light_state(ctx, LIGHT_ON) != 0)
                     return -1;
-                }
-
-                ctx->current_state = LIGHT_ON;
             }
 
             ctx->last_pir_state = PIR_ACTIVE;
@@ -425,19 +661,15 @@ static int handle_timer_event(LightingContext *ctx)
         logger_error("Invalid timer read");
         return -1;
     }
-        switch (ctx->current_state)
+    /* Ignore automatic transitions during manual control */
+    if (ctx->mode == CONTROL_MODE_MANUAL)
+        return 0;
+    switch (ctx->current_state)
     {
         case LIGHT_ON:
 
-            if (set_light_state(&ctx->led1,
-                                &ctx->led2,
-                                LIGHT_DIM,
-                                &ctx->config) != 0)
-            {
+            if (set_light_state(ctx, LIGHT_DIM) != 0)
                 return -1;
-            }
-
-            ctx->current_state = LIGHT_DIM;
 
             if (start_timer(ctx->timer_fd,
                             ctx->config.dim_duration_sec) != 0)
@@ -449,15 +681,8 @@ static int handle_timer_event(LightingContext *ctx)
 
         case LIGHT_DIM:
 
-            if (set_light_state(&ctx->led1,
-                                &ctx->led2,
-                                LIGHT_OFF,
-                                &ctx->config) != 0)
-            {
+            if (set_light_state(ctx, LIGHT_OFF) != 0)
                 return -1;
-            }
-
-            ctx->current_state = LIGHT_OFF;
 
             break;
 
@@ -481,12 +706,8 @@ static void publish_lighting(LightingContext *ctx)
         ctx->current_state == LIGHT_DIM ? "DIM" :
         "OFF";
 
-    /* Determine the commanded brightness */
-    unsigned int level =
-        ctx->current_state == LIGHT_ON ? BRIGHTNESS_FULL :
-        ctx->current_state == LIGHT_DIM ?
-        ctx->config.dim_brightness_percent :
-        BRIGHTNESS_OFF;
+    /* Report the last successfully commanded brightness */
+    unsigned int level = ctx->brightness;
 
     /* Convert PIR state to readable text */
     const char *pir =
@@ -494,20 +715,28 @@ static void publish_lighting(LightingContext *ctx)
         ctx->last_pir_state == PIR_INACTIVE ? "INACTIVE" :
         "UNKNOWN";
 
-    /* Build the runtime state snapshot */
+        /* Convert operating mode to readable text */
+    const char *mode =
+        ctx->mode == CONTROL_MODE_MANUAL
+        ? "MANUAL"
+        : "AUTO";
+
+        /* Build the runtime state snapshot */
     int n = snprintf(data, sizeof(data),
                      "light=%s\n"
                      "brightness=%u\n"
                      "pir=%s\n"
                      "pir_rx_ms=%lld\n"
                      "last_update_ms=%lld\n"
-                     "pid=%ld\n",
+                     "pid=%ld\n"
+                     "mode=%s\n",
                      light,
                      level,
                      pir,
                      (long long)ctx->pir_rx_ms,
                      (long long)now,
-                     (long)getpid());
+                     (long)getpid(),
+                     mode);
 
     /* Publish the snapshot atomically */
     int failed =
@@ -554,7 +783,8 @@ static int run_event_loop(LightingContext *ctx)
 
         if (signals_stop_requested())
             break;
-                /* Handle IPC events first */
+
+        /* Check descriptor errors */
         for (int i = 0; i < ready; i++)
         {
             if (events[i].events & (EPOLLERR | EPOLLHUP))
@@ -562,14 +792,29 @@ static int run_event_loop(LightingContext *ctx)
                 logger_error("epoll descriptor error");
                 return EXIT_FAILURE;
             }
+        }
 
+        /* Process PIR reports first */
+        for (int i = 0; i < ready; i++)
+        {
             if (events[i].data.fd == ctx->ipc_fd)
             {
                 if (handle_ipc_event(ctx) != 0)
                     return EXIT_FAILURE;
             }
         }
-                /* Handle timer events */
+
+        /* Process user control requests */
+        for (int i = 0; i < ready; i++)
+        {
+            if (events[i].data.fd == ctx->control.socket_fd)
+            {
+                if (handle_control_event(ctx) != 0)
+                    return EXIT_FAILURE;
+            }
+        }
+
+        /* Process automatic timer transitions */
         for (int i = 0; i < ready; i++)
         {
             if (events[i].data.fd == ctx->timer_fd)
@@ -590,6 +835,13 @@ int main(void)
     LightingContext ctx = {
         .current_state = LIGHT_OFF,
         .last_pir_state = PIR_UNKNOWN,
+        .mode = CONTROL_MODE_AUTO,
+        .brightness = BRIGHTNESS_OFF,
+
+        .control = {
+            .socket_fd = -1,
+            .lock_fd = -1
+        },
         .ipc_fd = -1,
         .timer_fd = -1,
         .epoll_fd = -1
@@ -618,6 +870,9 @@ int main(void)
 
 
     if (init_timer(&ctx) != 0)
+        goto cleanup;
+
+    if (init_control(&ctx) != 0)
         goto cleanup;
 
     if (init_epoll(&ctx) != 0)

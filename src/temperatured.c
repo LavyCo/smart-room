@@ -16,9 +16,10 @@
 #include "gpio_hal.h"
 #include "timing.h"
 #include "runtime_state.h"
+#include "control.h"
 
 
-#define MAX_EVENTS 1
+#define MAX_EVENTS 2
 #define TIMEOUT_MS 1000
 
 typedef struct
@@ -31,6 +32,15 @@ typedef struct
     bool fan_on;
     bool sensor_failed;
     bool publish_failed;
+
+    /* Fan operating mode */
+    ControlMode mode;
+
+    /* Requested manual fan state */
+    bool manual_fan_on;
+
+    /* Manual control server */
+    ControlServer control;
 
     unsigned int read_errors;
 
@@ -117,16 +127,25 @@ static int update_temperature(TemperatureContext *ctx)
 
         ctx->sensor_failed = false;
 
-        on = fan_should_run(t,
-                            ctx->fan_on,
-                            &ctx->config);
-
-        if (t >= ctx->config.temperature_high)
-            reason = "high_temperature";
-        else if (t <= ctx->config.temperature_low)
-            reason = "low_temperature";
+        /* Select manual or automatic fan control */
+        if (ctx->mode == CONTROL_MODE_MANUAL)
+        {
+            on = ctx->manual_fan_on;
+            reason = "manual";
+        }
         else
-            reason = "hysteresis";
+        {
+            on = fan_should_run(t,
+                                ctx->fan_on,
+                                &ctx->config);
+
+            if (t >= ctx->config.temperature_high)
+                reason = "high_temperature";
+            else if (t <= ctx->config.temperature_low)
+                reason = "low_temperature";
+            else
+                reason = "hysteresis";
+        }
 
         snprintf(value, sizeof(value), "%.2f", t);
     }
@@ -141,6 +160,10 @@ static int update_temperature(TemperatureContext *ctx)
 
     /* Publish the current runtime state */
     int64_t now = timing_now_ms();
+    const char *mode =
+    ctx->mode == CONTROL_MODE_MANUAL
+    ? "MANUAL"
+    : "AUTO";
 
     int n = snprintf(state, sizeof(state),
         "temperature=%s\n"
@@ -151,7 +174,8 @@ static int update_temperature(TemperatureContext *ctx)
         "last_error=%d\n"
         "last_update_ms=%lld\n"
         "interval_sec=%d\n"
-        "pid=%ld\n",
+        "pid=%ld\n"
+        "mode=%s\n",
         value,
         !err,
         ctx->fan_on,
@@ -160,7 +184,8 @@ static int update_temperature(TemperatureContext *ctx)
         err,
         (long long)now,
         ctx->config.temperature_interval_sec,
-        (long)getpid());
+        (long)getpid(),
+        mode);
 
     bool failed =
         now < 0 ||
@@ -174,6 +199,121 @@ static int update_temperature(TemperatureContext *ctx)
         logger_warning("Temperature state publication failed");
 
     ctx->publish_failed = failed;
+
+    return 0;
+}
+/* Apply a validated fan control request */
+static ControlResult apply_fan_command(
+    TemperatureContext *ctx,
+    const ControlRequest *request)
+{
+    ControlMode previous_mode = ctx->mode;
+    bool previous_manual = ctx->manual_fan_on;
+
+    switch (request->command)
+    {
+        case CONTROL_SET_AUTO:
+
+            ctx->mode = CONTROL_MODE_AUTO;
+            break;
+
+        case CONTROL_SET_FAN:
+
+            ctx->mode = CONTROL_MODE_MANUAL;
+            ctx->manual_fan_on = request->value != 0;
+            break;
+
+        default:
+
+            return CONTROL_INVALID_COMMAND;
+    }
+
+    /* Read the sensor and apply the requested mode */
+    if (update_temperature(ctx) != 0)
+    {
+        ctx->mode = previous_mode;
+        ctx->manual_fan_on = previous_manual;
+
+        return CONTROL_HARDWARE_ERROR;
+    }
+
+    /* Reject manual OFF while the sensor is unavailable */
+    if (ctx->sensor_failed &&
+        request->command == CONTROL_SET_FAN &&
+        request->value == 0)
+    {
+        ctx->mode = previous_mode;
+        ctx->manual_fan_on = previous_manual;
+
+        logger_warning("Fan OFF blocked by fail-safe");
+
+        if (update_temperature(ctx) != 0)
+            return CONTROL_HARDWARE_ERROR;
+
+        return CONTROL_SAFETY_OVERRIDE;
+    }
+
+    if (ctx->mode != previous_mode)
+    {
+        if (ctx->mode == CONTROL_MODE_MANUAL)
+            logger_info("Fan switched to MANUAL mode");
+        else
+            logger_info("Fan switched to AUTO mode");
+    }
+
+    return CONTROL_OK;
+}
+/* Receive and execute a fan control request */
+static int handle_control_event(TemperatureContext *ctx)
+{
+    ControlRequest request;
+    ControlResponse response;
+    ControlPeer peer;
+    ControlResult result;
+
+    int received;
+
+    received = control_server_receive(&ctx->control,
+                                      &request,
+                                      &peer);
+
+    if (received == 0)
+        return 0;
+
+    if (received < 0)
+    {
+        if (errno == EBADMSG)
+        {
+            logger_warning("Malformed fan control request");
+            return 0;
+        }
+
+        logger_error("Failed to receive fan control request");
+        return -1;
+    }
+
+    result = control_validate_request(&request);
+
+    if (result == CONTROL_OK)
+        result = apply_fan_command(ctx, &request);
+
+    response.version = CONTROL_VERSION;
+    response.result = result;
+    response.mode = ctx->mode;
+    response.value = ctx->fan_on ? 1 : 0;
+
+    if (control_server_reply(&ctx->control,
+                             &peer,
+                             &response) != 0)
+    {
+        logger_warning("Failed to send fan control response");
+    }
+
+    if (result == CONTROL_HARDWARE_ERROR)
+    {
+        logger_error("Fan control hardware failure");
+        return -1;
+    }
 
     return 0;
 }
@@ -250,6 +390,18 @@ static int init_epoll(TemperatureContext *ctx)
         logger_error("Failed to add timer to epoll");
         return -1;
     }
+    /* Register the fan control socket */
+    event.events = EPOLLIN;
+    event.data.fd = ctx->control.socket_fd;
+
+    if (epoll_ctl(ctx->epoll_fd,
+                  EPOLL_CTL_ADD,
+                  ctx->control.socket_fd,
+                  &event) < 0)
+    {
+        logger_error("Failed to register fan control socket");
+        return -1;
+    }
 
     logger_info("Epoll initialized successfully");
 
@@ -322,6 +474,13 @@ static int run_event_loop(TemperatureContext *ctx)
                 if (handle_timer_event(ctx) != 0)
                     return EXIT_FAILURE;
             }
+            else if (events[i].data.fd ==
+                ctx->control.socket_fd &&
+                (events[i].events & EPOLLIN))
+            {
+                if (handle_control_event(ctx) != 0)
+                    return EXIT_FAILURE;
+            }
         }
     }
 
@@ -332,6 +491,8 @@ static int run_event_loop(TemperatureContext *ctx)
 static int cleanup_resources(TemperatureContext *ctx)
 {
     int result = 0;
+     /* Release the fan control socket */
+    control_server_close(&ctx->control);
 
     if (ctx->epoll_fd >= 0)
     {
@@ -378,6 +539,14 @@ int main(void)
     TemperatureContext ctx = {
         .sensor.fd = -1,
         .fan_on = false,
+        .mode = CONTROL_MODE_AUTO,
+        .manual_fan_on = false,
+
+        .control = {
+            .socket_fd = -1,
+            .lock_fd = -1
+        },
+
         .timer_fd = -1,
         .epoll_fd = -1
     };
@@ -404,6 +573,15 @@ int main(void)
 
     if (init_timer(&ctx) != 0)
         goto cleanup;
+
+    if (control_server_init(&ctx.control,
+                            TEMPERATURE_CONTROL_PATH) != 0)
+    {
+        logger_error("Failed to initialize fan control socket");
+        goto cleanup;
+    }
+
+    logger_info("Fan control socket initialized");
 
     if (init_epoll(&ctx) != 0)
         goto cleanup;
