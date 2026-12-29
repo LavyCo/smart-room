@@ -1,10 +1,10 @@
 # Smart Room – Embedded Linux
 
-**v0.6.0 · Integrated runtime monitoring**
+**v0.8.0 · Manual and automatic control, serial UI and Buildroot integration · 29 December 2026**
 
 Smart Room runs three C processes on a Raspberry Pi 5 with Buildroot. A PIR sensor controls two dimmable LEDs. A BME280 temperature sensor controls a relay-driven fan. The lighting and temperature loops run independently.
 
-The packaged image starts the application at boot. On the Pi, run `monit -c /etc/monitrc summary` as root to check all three processes. [See startup and recovery](#startup-and-recovery) for logs and service commands.
+The terminal menu opens on the serial console at boot. Exit returns to the login prompt while Monit continues supervising the three processes. [Open the interface](#using-the-terminal-interface) · [Build the image](#package-configuration) · [Check service health](#startup-and-recovery)
 
 ## Architecture
 
@@ -24,9 +24,13 @@ flowchart TD
     S["BME280 · I2C"] --> D["temperatured"]
     D --> R["Relay · GPIO24"]
     R --> F["Fan"]
+    I --> U["Serial menu · Dialog"]
+    U --> C["smart-room-control"]
+    C -->|lighting.control| L
+    C -->|temperature.control| D
 ```
 
-### Lighting and recovery
+### Automatic lighting and recovery
 
 - **`motiond`** reports GPIO edges immediately. It also reads the current PIR level at startup and once per second using a periodic `timerfd`. This lets a restarted receiver recover the current state even when the sensor produces no new edge.
 - **`lightingd`** binds the Linux abstract Unix datagram socket `@smart_room_motion` before initializing PWM. A second receiver fails before touching the LEDs. The kernel releases the address when the last reference to the socket closes. No socket file needs manual cleanup.
@@ -47,7 +51,7 @@ The receiver tracks the last PIR report separately from the three lighting state
 
 ### Temperature and fan control
 
-**`temperatured`** uses a periodic timer and two thresholds. At or above the high threshold it turns the fan on. At or below the low threshold it turns the fan off. Between thresholds it keeps the previous state to avoid rapid switching. If BME280 initialization or a reading fails, the daemon requests fan activation and retries sensor initialization on a later cycle.
+**`temperatured`** samples periodically and applies two thresholds in AUTO mode. At or above the high threshold it turns the fan on. At or below the low threshold it turns the fan off. Between thresholds it keeps the previous state to avoid rapid switching. If BME280 initialization or a reading fails, the daemon requests fan activation and retries sensor initialization on a later cycle.
 
 All three processes use shared logging and signal handling. `SIGINT` and `SIGTERM` request an orderly shutdown. Recovery tests in v0.3.0 used manual restarts.
 
@@ -76,7 +80,13 @@ The checked-in timeout is set for demonstrations. The 15 seconds start when the 
 
 ## Using the terminal interface
 
-Run `scripts/smart-room-ctl` with a POSIX shell and Dialog. The Pi tests used a temporary ARM64 deployment of Dialog, ncurses and the vt100 terminfo entry. Packaging the interface in the boot image is still pending.
+Connect the USB-to-UART adapter and open Minicom on the host **before powering on the Pi**. Use an 80 × 24 or larger terminal, 115200 baud, 8N1 and no flow control. Adjust the device path if needed.
+
+```sh
+sudo minicom -D /dev/ttyUSB0 -b 115200
+```
+
+BusyBox init launches the menu once on `ttyAMA0` with `TERM=vt100`. Select **Exit** for the login prompt. After logging in as root, run `/usr/bin/smart-room-ui` to reopen the menu. This course demo allows control before login. Restrict physical access to the serial console.
 
 ### Try the menus on a Linux VM
 
@@ -95,17 +105,27 @@ From the repository root, use a private configuration copy. The script saves cha
 )
 ```
 
-### Apply settings on the Pi
+### Control the devices on the Pi
 
-Run as root with the three daemons already supervised. Build the daemons with `-DSMART_ROOM_SYSTEM_CONFIG` so they load `/etc/smart_room.conf`. With the tested temporary bundle in place, launch from the serial console with
+**Manual Control** sets both LEDs together from 0 to 100% in steps of 10 or requests fan ON/OFF. **Automatic Mode** returns each controller to AUTO independently. These commands leave `/etc/smart_room.conf` unchanged. Each controller starts in AUTO after a restart.
+
+The same commands are available from a root shell. The last two commands restore automatic operation.
 
 ```sh
-ui=/tmp/smart-room-dialog
-TERM=vt100 LINES=24 COLUMNS=80 \
-LD_LIBRARY_PATH="$ui/lib" TERMINFO="$ui/terminfo" \
-DIALOG_BIN="$ui/bin/dialog" SMART_ROOM_DIALOGRC="$ui/smart_room.dialogrc" \
-SMART_ROOM_CONFIG=/etc/smart_room.conf "$ui/smart-room-ctl"
+smart-room-control lighting 70
+smart-room-control fan on
+smart-room-control fan off
+smart-room-control lighting auto
+smart-room-control fan auto
 ```
+
+- **Lighting.** Manual brightness cancels the countdown. PIR reports still update the display. When switching back to AUTO, a fresh active report (at most three seconds old) turns the lights fully on. Inactive or stale input leaves them off until motion is reported.
+- **Fan.** A sensor fault forces an ON command and blocks manual OFF. After sensor recovery, the previous manual choice can take effect again.
+- **Communication.** The client sends a four-byte request over a local Unix datagram socket and waits up to two seconds for a four-byte reply carrying the protocol version, result, mode and value. The daemons handle requests through `epoll` on `/run/smart-room/lighting.control` and `/run/smart-room/temperature.control`. Each daemon retains ownership of its hardware.
+
+### Save settings on the Pi
+
+Use the settings menus to change persistent defaults. The packaged daemons read `/etc/smart_room.conf`.
 
 | Menu | Choices | Service restarted on Save |
 |---|---|---|
@@ -118,7 +138,7 @@ If verification fails, the script checks for external edits before attempting to
 
 ### Monitor lighting and temperature
 
-**System Status → Refresh** reads Monit and two independent snapshots. The display updates on demand. A failure in one controller leaves the other column available.
+**System Status → Refresh** reads Monit and two independent snapshots. The display updates on demand. A failure in one controller leaves the other column available. Each column shows its own `mode` (`AUTO` or `MANUAL`).
 
 `lightingd` publishes `/run/smart-room/lighting.state` atomically. It records the light state, commanded brightness, last PIR value, report time, publication time and PID. The UI checks the executable, PID and field consistency. A snapshot older than three seconds is stale. If only the PIR report is older than three seconds, the UI shows **UNKNOWN** and keeps the current light command visible. Repeated inactive reports refresh the PIR timestamp without restarting the countdown.
 
@@ -212,15 +232,14 @@ The tested image uses the course Buildroot 2026.08 tree for Raspberry Pi 5. Its 
 Smart Room is integrated into Buildroot 2026.08 using
 the BR2_EXTERNAL mechanism and generic-package infrastructure.
 
-The package builds and installs all three application daemons
-using the Buildroot cross-compilation toolchain.
+The package cross-compiles three daemons and `smart-room-control`. It installs the menu, serial launcher, configuration and init scripts.
 
 #### Dependencies
 
 - libgpiod
 - c-periphery
 - i2c-tools
-- Monit (selected by the Smart Room package)
+- Monit, Dialog and ncurses for supervision and the terminal interface
 - BusyBox init and `start-stop-daemon` on the tested image
 
 #### Package configuration
@@ -237,6 +256,13 @@ Enable the package under:
 External options -> Smart Room -> smart-room
 ```
 
+Keep the course overlay and run the Smart Room [post-build script](buildroot-external/board/raspberrypi5/post-build.sh) after the board script. Check these values in the resulting Buildroot configuration before building.
+
+```text
+BR2_ROOTFS_OVERLAY="board/raspberrypi5/logtel-overlay"
+BR2_ROOTFS_POST_BUILD_SCRIPT="board/raspberrypi5/post-build.sh $(BR2_EXTERNAL_SMARTROOM_PATH)/board/raspberrypi5/post-build.sh"
+```
+
 #### Build
 
 ```bash
@@ -247,11 +273,12 @@ make
 #### Rebuild after local source changes
 
 ```bash
-make smart-room-reconfigure
+make smart-room-dirclean
+make smart-room
 make
 ```
 
-In this tree, `smart-room-rebuild` produced missing `.files-list*.before` warnings. Reconfiguring regenerated the installation records. The final `make` refreshes `output/images/sdcard.img`.
+The package clean step forces a fresh copy of the local sources. The final `make` refreshes `output/images/sdcard.img`.
 
 #### Installed files
 
@@ -260,6 +287,12 @@ In this tree, `smart-room-rebuild` produced missing `.files-list*.before` warnin
 | `/usr/bin/motiond` | PIR motion detection |
 | `/usr/bin/lightingd` | Hardware PWM lighting control |
 | `/usr/bin/temperatured` | Temperature and fan control |
+| `/usr/bin/smart-room-control` | Local request and reply client |
+| `/usr/bin/smart-room-ctl` | Interactive shell menu |
+| `/usr/bin/smart-room-ui` | Serial launcher |
+| `/usr/bin/dialog` | Terminal widgets |
+| `/etc/smart_room.dialogrc` | Menu appearance |
+| `/etc/init.d/S39console` | Reduce kernel console output at boot |
 | `/etc/smart_room.conf` | System configuration |
 | `/usr/bin/monit` | Supervisor installed by the Monit package |
 | [`/etc/monitrc`](buildroot-external/package/smart-room/monitrc) | Monitoring rules, mode 0600 |
@@ -270,6 +303,8 @@ The [package recipe](buildroot-external/package/smart-room/smart-room.mk) synchr
 ## Startup and recovery
 
 BusyBox runs `rcS`, which invokes `S99monit start` before the login prompt. The script generates local credentials under `/run/smart-room/`, validates the configuration and starts Monit. The CLI communicates over `/run/smart-room-monit.sock` (0600). Keep the generated credentials private.
+
+After `rcS`, the entry `ttyAMA0::wait:/usr/bin/smart-room-ui` runs the UI once. When it exits, init proceeds to the login consoles. Monit runs independently. No Screen session is required. On the tested Pi, `/var/log/messages` resolves to `/tmp/messages` on tmpfs. Copy logs before reboot. `S39console` reduces console output while kernel messages remain available through `dmesg`.
 
 Monit checks each PID file every two seconds. On first boot, a missing process triggers its initial start. Look for the following running confirmation in syslog. PID checks establish process presence only. A stalled loop can still have a PID.
 
@@ -310,7 +345,7 @@ Keep the ARM binaries in `bin-arm/` and the native test binaries in `bin/`. Copy
 
 ### Standalone development only
 
-Skip this section on a normally booted packaged image. For standalone tests, stop supervision first and use a shell in the deployment directory. Stop any existing instances before starting the daemons. Run standalone hardware tests only while the corresponding hardware is free.
+Skip this section on a normally booted packaged image. For standalone tests, stop supervision first and use a shell in the deployment directory. Stop any existing instances before starting the daemons. Run standalone hardware tests only while the corresponding hardware is free. Ensure `/run/smart-room` exists with mode 0700 and is owned by the account running the daemons.
 
 ```sh
 ./bin-arm/test_ipc
@@ -383,9 +418,21 @@ The VM and Raspberry Pi 5 passed all seven IPC checks in [tests/test_ipc.c](test
 | Pi, packaged image | Monit started before login. All three processes ran from `/usr/bin` and reported OK. Two logged cycles showed 15 seconds to DIM and 5 more to OFF. |
 | Pi, packaged stop | `S99monit stop` stopped the supervisor and all daemons. PID files, GPIO claims, exported PWM channels and the IPC address disappeared. |
 
+### v0.7.0 and v0.8.0 validation · 29 December 2026
+
+| Environment | Observed result |
+|---|---|
+| Linux VM | 17 communication tests, 14 mock-server scenarios, 23 lighting tests and 6 fan tests passed. Simulated faults covered LED rollback and the fan override during sensor failure. |
+| VM, separate processes | Motion left manual brightness at 70%. AUTO restored 100% with active PIR. Inactivity then switched the lights off. |
+| Raspberry Pi 5, existing card | Dialog showed 70% brightness and a manual fan ON command at 19.82 °C. Returning both controllers to AUTO showed both OFF at 19.85 °C. The configuration matched its backup byte for byte. |
+| Pi reboot, existing card | The serial menu opened at startup. After Exit and login, Monit reported all three processes OK. Both controllers reported AUTO. |
+| Buildroot 2026.08 | Generated a 153 MiB SD image. Checked installed files and the single UI launch entry in the target tree. Verified backup checksums for the image, configuration and defconfig. |
+
+The newly generated image still needs a fresh-card boot test. The Pi results above used the existing card updated during development.
+
 ### v0.6.0 validation · 28 December 2026
 
-The Raspberry Pi 5 ran an ARM64 build and a temporary Dialog bundle on the serial console. The bundle under `/tmp` must be redeployed after reboot. Both state files are recreated by their controllers.
+These earlier Pi tests used a temporary ARM64 Dialog bundle under `/tmp`. The v0.8.0 package installs the interface in the target filesystem.
 
 | Controlled test | Observed result |
 |---|---|
@@ -429,18 +476,15 @@ Host checks included ten lighting scenarios with real timerfd and simulated PWM 
 | [v0.4.0](https://github.com/LavyCo/smart-room/tree/v0.4.0) | Monit supervision, restart limits, BusyBox startup and orderly shutdown |
 | [v0.5.0](https://github.com/LavyCo/smart-room/tree/v0.5.0) | Dialog settings, selective Monit restarts and temperature snapshots |
 | v0.6.0 | Combined lighting and temperature status, PIR freshness and service isolation |
+| [v0.7.0](https://github.com/LavyCo/smart-room/tree/v0.7.0) | Manual and automatic controls, local control client and fan override |
+| [v0.8.0](https://github.com/LavyCo/smart-room/tree/v0.8.0) | Packaged Dialog interface, automatic serial startup and console logging settings |
 
 ## Planned work
 
-- Verify repeat start, restart, shutdown through rcK and a full lighting cycle before login with the computer and network disconnected.
-- Repeat fault injection with the packaged binaries.
-- Evaluate a heartbeat for detecting a stalled event loop while the process still exists.
-- Implement manual controls and automatic mode selection through the hardware-owning daemons.
-- Package the UI, Dialog, terminal data and keyboard configuration in Buildroot. Verify recovery on the packaged image.
-- Complete hardware disconnection and recovery tests.
-- Enable Git-based package source retrieval.
-- Provide a reproducible Buildroot configuration.
-- Validate the final standalone SD card image.
+- Group each process with its source and README, then update the build paths.
+- Prepare the source repository and a separate Buildroot patch with a README, base revision and reproducible configuration. Exclude credentials and local build output.
+- Rebuild from a clean checkout and boot a spare card. Check serial startup, manual control, return to AUTO, Exit and continued supervision without network access.
+- Repeat hardware recovery checks on the packaged image.
 
 ## Version Management
 
