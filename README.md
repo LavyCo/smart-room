@@ -1,10 +1,12 @@
 # Smart Room – Embedded Linux
 
-**v0.8.0 · Manual and automatic control, serial UI and Buildroot integration · 29 December 2026**
+**Raspberry Pi 5 · Buildroot 2026.08 · Clean boot validated 30 December 2026**
 
 Smart Room runs three C processes on a Raspberry Pi 5 with Buildroot. A PIR sensor controls two dimmable LEDs. A BME280 temperature sensor controls a relay-driven fan. The lighting and temperature loops run independently.
 
 The terminal menu opens on the serial console at boot. Exit returns to the login prompt while Monit continues supervising the three processes. [Open the interface](#using-the-terminal-interface) · [Build the image](#package-configuration) · [Check service health](#startup-and-recovery)
+
+This repository contains the application source, tests and configuration. The [Buildroot patch and installation guide](https://github.com/LavyCo/smart-room-buildroot-patch) provide the board integration and boot setup.
 
 ## Architecture
 
@@ -86,7 +88,17 @@ Connect the USB-to-UART adapter and open Minicom on the host **before powering o
 sudo minicom -D /dev/ttyUSB0 -b 115200
 ```
 
-BusyBox init launches the menu once on `ttyAMA0` with `TERM=vt100`. Select **Exit** for the login prompt. After logging in as root, run `/usr/bin/smart-room-ui` to reopen the menu. This course demo allows control before login. Restrict physical access to the serial console.
+BusyBox init launches the menu once on `ttyAMA0` with `TERM=vt100`. This course demo allows control before login. Restrict physical access to the serial console.
+
+### Reopen the menu after Exit
+
+Select **Exit** to reach the login prompt. Log in as root on the Pi and run:
+
+```sh
+/usr/bin/smart-room-ui
+```
+
+The controllers continue running under Monit while the menu is closed.
 
 ### Try the menus on a Linux VM
 
@@ -165,9 +177,7 @@ Each [application directory](src/README.md) contains its C source and a guide to
 - [scripts/](scripts/README.md) – Interactive terminal controls.
 - [config/](config/README.md) – Configuration files.
 - [tests/](tests/README.md) – Test programs.
-- `overlays/` – Device Tree Overlay source files.
 - `Makefile` – Build configuration.
-- `buildroot-external/` – Custom Buildroot package and external tree integration.
 
 ## Hardware Mapping
 
@@ -220,9 +230,9 @@ The following configuration enables hardware PWM support:
 
 The custom Device Tree Overlay enables the RP1 PWM controller and configures GPIO18 and GPIO19 for PWM operation.
 
-Overlay source:
+The patch installs the overlay source at the following path inside the course Buildroot tree.
 
-`overlays/smart-room-pwm-overlay.dts`
+`board/raspberrypi/overlays/smart-room-pwm-overlay.dts`
 
 Boot configuration:
 
@@ -231,7 +241,7 @@ dtparam=i2c_arm=on
 dtoverlay=smart-room-pwm
 ```
 
-The tested image uses the course Buildroot 2026.08 tree for Raspberry Pi 5. Its local board changes are required for this build. The repository contains the DTS source. The board patch was applied to a fresh extraction of the course archive for the 30 December validation.
+The [separate patch repository](https://github.com/LavyCo/smart-room-buildroot-patch) targets the original course archive `rpi-buildroot-2026.08.tar.gz`.
 
 - The board's `config_5.txt` enables I2C and loads the overlay. Ensure `i2c-dev` is available at boot.
 - The local `post-image.sh` uses the host `dtc -@` to compile the board copy of the DTS into `overlays/smart-room-pwm.dtbo` in the firmware directory before creating the boot partition.
@@ -251,7 +261,7 @@ We wanted the course Buildroot tree to remain an identifiable baseline. Keeping 
 - **Boot behavior.** The external post-build script runs after the course board script. It adds the serial menu to BusyBox init while Monit supervises the daemons independently.
 - **Board dependencies.** The Raspberry Pi 5 still needs the RP1 PWM overlay, firmware configuration and image-generation steps. Those changes must be accounted for when preparing the patch against the original course archive.
 
-The current recipe uses local sources from the parent of the external tree. Moving that tree changes where Buildroot looks for the application. The two-repository submission must specify the source revision and checkout layout, then verify them with a fresh build and a boot from the resulting SD image.
+The patched recipe uses local sources. Keep `smart-room/` beside `rpi-buildroot-2026.08/`. The patch installs `buildroot-external/` inside the Buildroot directory.
 
 #### Dependencies
 
@@ -263,31 +273,16 @@ The current recipe uses local sources from the parent of the external tree. Movi
 
 #### Package configuration
 
-From the configured Buildroot directory, with this repository at `~/smart-room`, enable libgpiod, c-periphery and i2c-tools first.
+Follow the [installation guide](https://github.com/LavyCo/smart-room-buildroot-patch) for input checksums and checkout instructions. With the archive freshly extracted, the application checked out alongside it and the patch repository in the same workspace, run:
 
 ```bash
-make BR2_EXTERNAL="$HOME/smart-room/buildroot-external" menuconfig
+cd rpi-buildroot-2026.08
+git apply --check ../smart-room-buildroot-patch/smart-room.patch && git apply ../smart-room-buildroot-patch/smart-room.patch
+make BR2_EXTERNAL="$PWD/buildroot-external" trn_raspberrypi5_defconfig
+make BR2_EXTERNAL="$PWD/buildroot-external"
 ```
 
-Enable the package under:
-
-```text
-External options -> Smart Room -> smart-room
-```
-
-Keep the course overlay and run the Smart Room [post-build script](buildroot-external/board/raspberrypi5/post-build.sh) after the board script. Check these values in the resulting Buildroot configuration before building.
-
-```text
-BR2_ROOTFS_OVERLAY="board/raspberrypi5/logtel-overlay"
-BR2_ROOTFS_POST_BUILD_SCRIPT="board/raspberrypi5/post-build.sh $(BR2_EXTERNAL_SMARTROOM_PATH)/board/raspberrypi5/post-build.sh"
-```
-
-#### Build
-
-```bash
-make smart-room
-make
-```
+The resulting image is `output/images/sdcard.img`. Apply the patch only once per extraction.
 
 #### Rebuild after local source changes
 
@@ -314,10 +309,10 @@ The package clean step forces a fresh copy of the local sources. The final `make
 | `/etc/init.d/S39console` | Reduce kernel console output at boot |
 | `/etc/smart_room.conf` | System configuration |
 | `/usr/bin/monit` | Supervisor installed by the Monit package |
-| [`/etc/monitrc`](buildroot-external/package/smart-room/monitrc) | Monitoring rules, mode 0600 |
-| [`/etc/init.d/S99monit`](buildroot-external/package/smart-room/S99monit) | Startup and shutdown script, mode 0755 |
+| `/etc/monitrc` | Monitoring rules, mode 0600 |
+| `/etc/init.d/S99monit` | Startup and shutdown script, mode 0755 |
 
-The [package recipe](buildroot-external/package/smart-room/smart-room.mk) synchronizes the local checkout. Pushing a Git tag does not change the sources used by an existing VM build.
+The package recipe copies the local application sources. After changing revisions, rebuild the package and regenerate the image.
 
 ## Startup and recovery
 
@@ -514,8 +509,7 @@ Host checks included ten lighting scenarios with real timerfd and simulated PWM 
 
 ## Planned work
 
-- Prepare the source repository and a separate Buildroot patch with a README, base revision and reproducible configuration. Exclude credentials and local build output.
-- Check the final published source and patch against the inputs used for the clean build.
+- Verify the published patch checksum against the clean build inputs.
 - Repeat hardware recovery checks on the packaged image.
 
 ## Version Management
