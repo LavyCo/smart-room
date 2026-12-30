@@ -63,10 +63,10 @@ $(BIN_DIR):
 
 $(BIN_DIR)/%: $(SRC_DIR)/%.c $(COMMON_SRC) $(COMMON_HDR) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< $(COMMON_SRC) -o $@
-$(BIN_DIR)/motiond: $(SRC_DIR)/motiond.c $(COMMON_SRC) $(COMMON_HDR) $(GPIO_SRC) $(GPIO_HDR) $(IPC_SRC) $(IPC_HDR) | $(BIN_DIR)
+$(BIN_DIR)/motiond: $(SRC_DIR)/motiond/motiond.c $(COMMON_SRC) $(COMMON_HDR) $(GPIO_SRC) $(GPIO_HDR) $(IPC_SRC) $(IPC_HDR) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< $(COMMON_SRC) $(GPIO_SRC) $(IPC_SRC) -o $@ -lgpiod
 
-$(BIN_DIR)/lightingd: $(SRC_DIR)/lightingd.c \
+$(BIN_DIR)/lightingd: $(SRC_DIR)/lightingd/lightingd.c \
 	$(COMMON_SRC) $(COMMON_HDR) \
 	$(PWM_SRC) $(PWM_HDR) \
 	$(IPC_SRC) $(IPC_HDR) \
@@ -74,7 +74,7 @@ $(BIN_DIR)/lightingd: $(SRC_DIR)/lightingd.c \
 	$(CONTROL_SRC) $(CONTROL_HDR) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< $(COMMON_SRC) $(PWM_SRC) $(IPC_SRC) $(STATE_SRC) $(CONTROL_SRC) -o $@ -lperiphery
 
-$(BIN_DIR)/temperatured: $(SRC_DIR)/temperatured.c \
+$(BIN_DIR)/temperatured: $(SRC_DIR)/temperatured/temperatured.c \
 	$(COMMON_SRC) $(COMMON_HDR) \
 	$(GPIO_SRC) $(GPIO_HDR) \
 	$(I2C_SRC) $(I2C_HDR) \
@@ -82,7 +82,7 @@ $(BIN_DIR)/temperatured: $(SRC_DIR)/temperatured.c \
 	$(CONTROL_SRC) $(CONTROL_HDR) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< $(COMMON_SRC) $(GPIO_SRC) $(I2C_SRC) $(STATE_SRC) $(CONTROL_SRC) -o $@ -lgpiod -li2c
 
-$(BIN_DIR)/smart-room-control: $(SRC_DIR)/smart-room-control.c \
+$(BIN_DIR)/smart-room-control: $(SRC_DIR)/smart-room-control/smart-room-control.c \
 	$(CONTROL_SRC) $(CONTROL_HDR) \
 	common/timing.c include/timing.h | $(BIN_DIR)
 	$(CC) $(CFLAGS) $< $(CONTROL_SRC) common/timing.c -o $@
