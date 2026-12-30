@@ -148,7 +148,17 @@ The UI checks process identity and flags samples older than three sampling inter
 
 ## Project Structure
 
-- `src/` – Application processes.
+Each application directory contains its C source and a guide to its behavior and interfaces.
+
+| Application | Responsibility | Source |
+|---|---|---|
+| [motiond](src/motiond/README.md) | Report PIR changes and synchronize the current sensor level | [motiond.c](src/motiond/motiond.c) |
+| [lightingd](src/lightingd/README.md) | Control both PWM outputs and handle automatic and manual lighting | [lightingd.c](src/lightingd/lightingd.c) |
+| [temperatured](src/temperatured/README.md) | Sample the BME280 and control the fan relay | [temperatured.c](src/temperatured/temperatured.c) |
+| [smart-room-control](src/smart-room-control/README.md) | Send one command from the shell or Dialog and report the result | [smart-room-control.c](src/smart-room-control/smart-room-control.c) |
+
+### Shared code and build files
+
 - `common/` – Shared utilities.
 - `hal/` – Hardware abstraction layer.
 - `include/` – Header files.
@@ -481,7 +491,6 @@ Host checks included ten lighting scenarios with real timerfd and simulated PWM 
 
 ## Planned work
 
-- Group each process with its source and README, then update the build paths.
 - Prepare the source repository and a separate Buildroot patch with a README, base revision and reproducible configuration. Exclude credentials and local build output.
 - Rebuild from a clean checkout and boot a spare card. Check serial startup, manual control, return to AUTO, Exit and continued supervision without network access.
 - Repeat hardware recovery checks on the packaged image.
