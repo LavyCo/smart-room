@@ -1,7 +1,0 @@
-#!/bin/sh
-
-# Smart Room - Serial console interface
-
-export TERM=vt100
-
-exec /usr/bin/smart-room-ctl
