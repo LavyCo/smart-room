@@ -148,7 +148,7 @@ The UI checks process identity and flags samples older than three sampling inter
 
 ## Project Structure
 
-Each application directory contains its C source and a guide to its behavior and interfaces.
+Each [application directory](src/README.md) contains its C source and a guide to its behavior and interfaces.
 
 | Application | Responsibility | Source |
 |---|---|---|
@@ -159,12 +159,12 @@ Each application directory contains its C source and a guide to its behavior and
 
 ### Shared code and build files
 
-- `common/` – Shared utilities.
-- `hal/` – Hardware abstraction layer.
-- `include/` – Header files.
-- `scripts/` – Interactive terminal controls.
-- `config/` – Configuration files.
-- `tests/` – Test programs.
+- [common/](common/README.md) – Shared utilities.
+- [hal/](hal/README.md) – Hardware abstraction layer.
+- [include/](include/README.md) – Header files.
+- [scripts/](scripts/README.md) – Interactive terminal controls.
+- [config/](config/README.md) – Configuration files.
+- [tests/](tests/README.md) – Test programs.
 - `overlays/` – Device Tree Overlay source files.
 - `Makefile` – Build configuration.
 - `buildroot-external/` – Custom Buildroot package and external tree integration.
@@ -231,7 +231,7 @@ dtparam=i2c_arm=on
 dtoverlay=smart-room-pwm
 ```
 
-The tested image uses the course Buildroot 2026.08 tree for Raspberry Pi 5. Its local board changes are required for this build. The repository contains the DTS source. The complete board patch is pending.
+The tested image uses the course Buildroot 2026.08 tree for Raspberry Pi 5. Its local board changes are required for this build. The repository contains the DTS source. The board patch was applied to a fresh extraction of the course archive for the 30 December validation.
 
 - The board's `config_5.txt` enables I2C and loads the overlay. Ensure `i2c-dev` is available at boot.
 - The local `post-image.sh` uses the host `dtc -@` to compile the board copy of the DTS into `overlays/smart-room-pwm.dtbo` in the firmware directory before creating the boot partition.
@@ -437,6 +437,20 @@ The VM and Raspberry Pi 5 passed all seven IPC checks in [tests/test_ipc.c](test
 | Pi, packaged image | Monit started before login. All three processes ran from `/usr/bin` and reported OK. Two logged cycles showed 15 seconds to DIM and 5 more to OFF. |
 | Pi, packaged stop | `S99monit stop` stopped the supervisor and all daemons. PID files, GPIO claims, exported PWM channels and the IPC address disappeared. |
 
+### Clean build and Raspberry Pi 5 boot · 30 December 2026
+
+The validation build used a fresh extraction of the course archive `rpi-buildroot-2026.08.tar.gz`, the 15-file Smart Room patch and an application-only export from commit `63f8c48`. The application directory `smart-room/` and the patched Buildroot directory were siblings. The external tree was inside the patched Buildroot directory.
+
+The build completed in 2 h 49 min. The flashed card matched all 159,384,064 bytes of the generated image. The Pi booted directly into the Dialog menu over UART without manual installation.
+
+| Check | Observed result |
+|---|---|
+| Automatic lighting | Motion produced ON at 100%. Inactivity led to DIM at 20% and OFF at 0%. |
+| Manual control | Both controllers showed MANUAL. Lighting held 70% with an inactive PIR and the fan command was ON at 22.78 °C. |
+| Return to AUTO and Exit | After login, both snapshots showed AUTO and Monit reported all three services OK at nine minutes of uptime. |
+| Temperature | The BME280 reported 22.46 °C, zero read errors and an OFF command due to low temperature. |
+| Network at final check | Wi-Fi was disconnected and the IPv4 route table was empty. The console and local status checks worked. |
+
 ### v0.7.0 and v0.8.0 validation · 29 December 2026
 
 | Environment | Observed result |
@@ -447,7 +461,7 @@ The VM and Raspberry Pi 5 passed all seven IPC checks in [tests/test_ipc.c](test
 | Pi reboot, existing card | The serial menu opened at startup. After Exit and login, Monit reported all three processes OK. Both controllers reported AUTO. |
 | Buildroot 2026.08 | Generated a 153 MiB SD image. Checked installed files and the single UI launch entry in the target tree. Verified backup checksums for the image, configuration and defconfig. |
 
-The newly generated image still needs a fresh-card boot test. The Pi results above used the existing card updated during development.
+The 29 December tests used the development card. The clean rebuild and boot results are recorded above.
 
 ### v0.6.0 validation · 28 December 2026
 
@@ -501,7 +515,7 @@ Host checks included ten lighting scenarios with real timerfd and simulated PWM 
 ## Planned work
 
 - Prepare the source repository and a separate Buildroot patch with a README, base revision and reproducible configuration. Exclude credentials and local build output.
-- Rebuild from a clean checkout and boot a spare card. Check serial startup, manual control, return to AUTO, Exit and continued supervision without network access.
+- Check the final published source and patch against the inputs used for the clean build.
 - Repeat hardware recovery checks on the packaged image.
 
 ## Version Management
