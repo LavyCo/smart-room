@@ -239,10 +239,19 @@ The tested image uses the course Buildroot 2026.08 tree for Raspberry Pi 5. Its 
 
 ### Smart Room Buildroot Package
 
-Smart Room is integrated into Buildroot 2026.08 using
-the BR2_EXTERNAL mechanism and generic-package infrastructure.
+Smart Room uses the Buildroot 2026.08 `generic-package` infrastructure.
 
 The package cross-compiles three daemons and `smart-room-control`. It installs the menu, serial launcher, configuration and init scripts.
+
+#### Why we chose BR2_EXTERNAL
+
+We wanted the course Buildroot tree to remain an identifiable baseline. Keeping Smart Room in an external tree lets us register the package in menuconfig without editing Buildroot's built-in package list. When reviewing the patch, we can distinguish the application packaging from Raspberry Pi board changes.
+
+- **Build integration.** `external.desc` names the tree, `Config.in` exposes the package and `external.mk` loads the package recipe. The recipe uses Buildroot's cross-compiler and dependency handling to build the application and install its binaries, configuration and startup scripts.
+- **Boot behavior.** The external post-build script runs after the course board script. It adds the serial menu to BusyBox init while Monit supervises the daemons independently.
+- **Board dependencies.** The Raspberry Pi 5 still needs the RP1 PWM overlay, firmware configuration and image-generation steps. Those changes must be accounted for when preparing the patch against the original course archive.
+
+The current recipe uses local sources from the parent of the external tree. Moving that tree changes where Buildroot looks for the application. The two-repository submission must specify the source revision and checkout layout, then verify them with a fresh build and a boot from the resulting SD image.
 
 #### Dependencies
 
