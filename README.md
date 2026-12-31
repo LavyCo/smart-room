@@ -1,6 +1,8 @@
-# Smart Room – Embedded Linux
+# Smart Room – Embedded Linux v1.0.0
 
 **Raspberry Pi 5 · Buildroot 2026.08 · Clean boot validated 30 December 2026**
+
+**Final project release** · [Application source v1.0.0](https://github.com/LavyCo/smart-room/tree/v1.0.0) · [Buildroot patch v1.0.0](https://github.com/LavyCo/smart-room-buildroot-patch/tree/v1.0.0) · [Performance measurements](#performance-measurements)
 
 Smart Room runs three C processes on a Raspberry Pi 5 with Buildroot. A PIR sensor controls two dimmable LEDs. A BME280 temperature sensor controls a relay-driven fan. The lighting and temperature loops run independently.
 
@@ -382,6 +384,23 @@ kill -TERM "$TEMP_PID" && wait "$TEMP_PID"
 
 ## Validation
 
+### Performance measurements
+
+On 31 December 2026, we measured the following on the Raspberry Pi 5 running the clean Buildroot image.
+
+| Requirement | Target | Observed result |
+|---|---|---|
+| NFR-01 · Lighting response | Motion to lighting command ≤ 100 ms | From PIR interrupt handler entry to the second PWM update, five trials averaged **126.8 µs** (0.1268 ms), with a range of 124–131 µs. |
+| NFR-02 · Temperature sampling | Once per second | All 21 consecutive intervals between temperature state updates were **1,000 ms**. |
+| NFR-03 · CPU usage | Average ≤ 5% of one core | The monitored processes averaged **0.367% of one core** over five minutes. |
+| NFR-05 · Memory use | Combined RSS ≤ 20 MB | Peak combined resident memory across 31 samples was **7.926 MB** (7,740 KiB). |
+
+**Lighting response.** Each trial began in AUTO with the lights off and the PIR inactive. Linux tracefs recorded `irq_handler_entry` for the PIR interrupt and successful `pwm_apply` events for both LED channels. The elapsed times to the second channel were 127, 131, 125, 127 and 124 µs. This measures the software path from interrupt handling through both PWM updates. Sensor detection time before the interrupt and the physical onset of light were outside the measurement.
+
+**Temperature updates.** We compared successive `last_update_ms` values in `/run/smart-room/temperature.state`. These timestamps measure how often the controller published its state.
+
+**CPU and memory.** During the five-minute run, motion triggered the lights and warming the sensor triggered the fan several times. We used CPU time counters from `/proc` and sampled combined `VmRSS` every 10 seconds, including the start and end. RSS rose from 7,696 to 7,740 KiB (+44 KiB) and remained at that level for the final two minutes. A longer test would be needed to rule out a slow memory leak.
+
 | Test | Platform | Result |
 |---|---|---|
 | Timing utilities | Linux VM | PASS |
@@ -435,6 +454,8 @@ The VM and Raspberry Pi 5 passed all seven IPC checks in [tests/test_ipc.c](test
 ### Clean build and Raspberry Pi 5 boot · 30 December 2026
 
 The validation build used a fresh extraction of the course archive `rpi-buildroot-2026.08.tar.gz`, the 15-file Smart Room patch and an application-only export from commit `63f8c48`. The application directory `smart-room/` and the patched Buildroot directory were siblings. The external tree was inside the patched Buildroot directory.
+
+The published [v1.0.0 patch](https://github.com/LavyCo/smart-room-buildroot-patch/blob/v1.0.0/smart-room.patch) matches the SHA-256 recorded for the validation patch (`875816d8ad6111858141dfd007118a4fd8a31bd1321e7f37308c8bffb19038eb`).
 
 The build completed in 2 h 49 min. The flashed card matched all 159,384,064 bytes of the generated image. The Pi booted directly into the Dialog menu over UART without manual installation.
 
@@ -506,10 +527,10 @@ Host checks included ten lighting scenarios with real timerfd and simulated PWM 
 | v0.6.0 | Combined lighting and temperature status, PIR freshness and service isolation |
 | [v0.7.0](https://github.com/LavyCo/smart-room/tree/v0.7.0) | Manual and automatic controls, local control client and fan override |
 | [v0.8.0](https://github.com/LavyCo/smart-room/tree/v0.8.0) | Packaged Dialog interface, automatic serial startup and console logging settings |
+| [v1.0.0](https://github.com/LavyCo/smart-room/tree/v1.0.0) | Final project release with separate application and Buildroot repositories, clean Raspberry Pi 5 boot validation and offline operation |
 
 ## Planned work
 
-- Verify the published patch checksum against the clean build inputs.
 - Repeat hardware recovery checks on the packaged image.
 
 ## Version Management
